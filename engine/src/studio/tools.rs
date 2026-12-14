@@ -1008,19 +1008,7 @@ async fn add_asset(st: &StudioState, site: &SiteRef, args: &Value) -> Result<Val
 
 async fn fetch_one_asset(root: &std::path::Path, site: &SiteRef, raw: &str, wanted: &str) -> Result<Value> {
     let url = safe_url(root, raw)?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .user_agent("SiteBox-Sols/1.0")
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 4
-                || !host_is_public(attempt.url().host_str().unwrap_or(""))
-            {
-                attempt.stop()
-            } else {
-                attempt.follow()
-            }
-        }))
-        .build()?;
+    let client = safe_client(root)?;
     let resp = client
         .get(url.clone())
         .send()
@@ -1208,14 +1196,21 @@ fn host_is_public(host: &str) -> bool {
 fn ip_is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
+            let o = v4.octets();
             !(v4.is_private()
                 || v4.is_loopback()
                 || v4.is_link_local()
                 || v4.is_broadcast()
                 || v4.is_unspecified()
-                || v4.is_multicast())
+                || v4.is_multicast()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xc0) == 64))
         }
         IpAddr::V6(v6) => {
+            // `::ffff:127.0.0.1` reaches loopback exactly like 127.0.0.1 does.
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return ip_is_public(IpAddr::V4(v4));
+            }
             let s = v6.segments();
             !(v6.is_loopback()
                 || v6.is_unspecified()
@@ -1255,7 +1250,11 @@ fn safe_url(root: &std::path::Path, raw: &str) -> Result<reqwest::Url> {
     if fetch_allowed(root, &u) {
         return Ok(u);
     }
-    let host = u.host_str().unwrap_or("");
+    let host = u
+        .host_str()
+        .unwrap_or("")
+        .trim_start_matches('[')
+        .trim_end_matches(']');
     if !host_is_public(host) {
         bail!("refusing to fetch a private or local address");
     }
@@ -1272,6 +1271,27 @@ fn safe_url(root: &std::path::Path, raw: &str) -> Result<reqwest::Url> {
         }
     }
     Ok(u)
+}
+
+/// The one outbound HTTP client: one timeout, one user agent, one redirect
+/// policy. Every hop of a redirect is vetted with `safe_url`, so a public page
+/// cannot bounce the fetch to loopback, the LAN or the metadata endpoint.
+fn safe_client(root: &std::path::Path) -> Result<reqwest::Client> {
+    let root = root.to_path_buf();
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .user_agent("SiteBox-Sols/1.0")
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 4
+                || safe_url(&root, attempt.url().as_str()).is_err()
+            {
+                attempt.stop()
+            } else {
+                attempt.follow()
+            }
+        }))
+        .build()
+        .context("building the outbound HTTP client")
 }
 
 pub async fn web_fetch(st: &StudioState, args: &Value) -> Result<Value> {
@@ -1293,19 +1313,7 @@ pub async fn web_fetch(st: &StudioState, args: &Value) -> Result<Value> {
         .get("render")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .user_agent("SiteBox-Sols/1.0")
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 4
-                || !host_is_public(attempt.url().host_str().unwrap_or(""))
-            {
-                attempt.stop()
-            } else {
-                attempt.follow()
-            }
-        }))
-        .build()?;
+    let client = safe_client(&st.root)?;
     let resp = client
         .get(url.clone())
         .send()
@@ -2844,5 +2852,54 @@ mod page_tests {
         assert!(out.contains("a&lt;b"), "{out}");
         assert!(out.contains("x &amp; y"), "{out}");
         assert!(out.contains("href=\"&lt;x&gt;\""), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod ssrf_tests {
+    use super::{ip_is_public, safe_url};
+    use std::net::IpAddr;
+    use std::path::Path;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().expect("ip")
+    }
+
+    #[test]
+    fn blocks_mapped_and_non_public_ip_literals() {
+        assert!(!ip_is_public(ip("127.0.0.1")));
+        assert!(!ip_is_public(ip("10.0.0.5")));
+        assert!(!ip_is_public(ip("169.254.169.254")));
+        assert!(!ip_is_public(ip("100.64.0.1")));
+        assert!(!ip_is_public(ip("0.1.2.3")));
+        assert!(!ip_is_public(ip("::1")));
+        assert!(!ip_is_public(ip("fe80::1")));
+        assert!(!ip_is_public(ip("fd00::1")));
+        // IPv4-mapped IPv6 is not a way around the guard.
+        assert!(!ip_is_public(ip("::ffff:127.0.0.1")));
+        assert!(!ip_is_public(ip("::ffff:192.168.1.1")));
+        assert!(ip_is_public(ip("1.1.1.1")));
+        assert!(ip_is_public(ip("2606:4700:4700::1111")));
+    }
+
+    #[test]
+    fn safe_url_refuses_targets_a_redirect_could_reach() {
+        // An allowlist in the developer's environment would legitimately open
+        // loopback; skip rather than fail on a local config.
+        if std::env::var("SOLS_FETCH_ALLOW").map(|v| !v.trim().is_empty()).unwrap_or(false) {
+            return;
+        }
+        let root = Path::new("/nonexistent-sitebox-root");
+        for u in [
+            "file:///etc/passwd",
+            "http://localhost/",
+            "http://127.0.0.1:8080/",
+            "http://[::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://169.254.169.254/latest/meta-data/",
+        ] {
+            assert!(safe_url(root, u).is_err(), "{u} should be refused");
+        }
+        assert!(safe_url(root, "http://93.184.216.34/").is_ok());
     }
 }

@@ -33,3 +33,6 @@ sites/*/.sitebox/
 # Studio runtime state: settings (contains the API key), threads, patches,
 # snapshots and screenshots. Never source.
 dashboard/data/studio/
+
+# watson dead-code analysis cache
+.watson/

@@ -697,30 +697,42 @@ fn build_messages(st: &StudioState, thread_id: &str, site: Option<&SiteRef>) -> 
         }
         out.push(obj);
     }
-    // A turn that died between the assistant's tool_calls and the tool results
-    // leaves a call with no answer in the store. The model endpoint rejects the
-    // whole transcript for that, so every later turn on the thread would fail.
-    // Drop unanswered calls and their orphan results.
+    Ok(prune_orphan_tool_calls(out))
+}
+
+/// A turn that died between the assistant's tool_calls and the tool results
+/// leaves a call with no answer in the store. The model endpoint rejects the
+/// whole transcript for that, so every later turn on the thread would fail.
+///
+/// Drop unanswered calls and their orphan results. A round can carry several
+/// calls at once (parallel tool use): every result of a kept assistant message
+/// must survive, not just the first one.
+fn prune_orphan_tool_calls(out: Vec<Value>) -> Vec<Value> {
+    use std::collections::HashSet;
     let mut clean: Vec<Value> = Vec::with_capacity(out.len());
+    // call ids of the assistant message currently being answered
+    let mut pending: HashSet<String> = HashSet::new();
     for (i, msg) in out.iter().enumerate() {
         match msg.get("role").and_then(|v| v.as_str()).unwrap_or("") {
             "tool" => {
                 let id = msg.get("tool_call_id").and_then(|v| v.as_str()).unwrap_or("");
-                let answered = clean
-                    .last()
-                    .and_then(|p| p.get("tool_calls").and_then(|c| c.as_array()))
-                    .map(|calls| calls.iter().any(|c| c.get("id").and_then(|v| v.as_str()) == Some(id)))
-                    .unwrap_or(false);
-                if answered {
+                // A tool message belongs to the assistant message before it, so
+                // only the id still pending from that message can keep it.
+                if pending.remove(id) {
                     clean.push(msg.clone());
                 }
             }
             "assistant" => {
+                pending.clear();
                 let ids: Vec<&str> = msg
                     .get("tool_calls")
                     .and_then(|v| v.as_array())
                     .map(|a| a.iter().filter_map(|c| c.get("id").and_then(|v| v.as_str())).collect())
                     .unwrap_or_default();
+                if ids.is_empty() {
+                    clean.push(msg.clone());
+                    continue;
+                }
                 let answered = ids.iter().all(|id| {
                     out[i + 1..]
                         .iter()
@@ -728,11 +740,92 @@ fn build_messages(st: &StudioState, thread_id: &str, site: Option<&SiteRef>) -> 
                         .any(|m| m.get("tool_call_id").and_then(|v| v.as_str()) == Some(*id))
                 });
                 if answered {
+                    pending = ids.into_iter().map(str::to_string).collect();
                     clean.push(msg.clone());
                 }
             }
-            _ => clean.push(msg.clone()),
+            _ => {
+                pending.clear();
+                clean.push(msg.clone());
+            }
         }
     }
-    Ok(clean)
+    clean
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prune_orphan_tool_calls;
+    use serde_json::{json, Value};
+
+    fn call(id: &str) -> Value {
+        json!({"id": id, "type": "function", "function": {"name": "read", "arguments": "{}"}})
+    }
+
+    fn assistant(ids: &[&str]) -> Value {
+        json!({"role": "assistant", "content": "", "tool_calls": ids.iter().map(|i| call(i)).collect::<Vec<_>>()})
+    }
+
+    fn tool(id: &str, body: &str) -> Value {
+        json!({"role": "tool", "tool_call_id": id, "name": "read", "content": body})
+    }
+
+    fn kept_ids(kept: &[Value]) -> Vec<&str> {
+        kept.iter()
+            .filter_map(|m| m.get("tool_call_id").and_then(|v| v.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn keeps_every_result_of_a_parallel_round() {
+        let out = vec![
+            json!({"role": "user", "content": "look at two files"}),
+            assistant(&["call_a", "call_b"]),
+            tool("call_a", "A"),
+            tool("call_b", "B"),
+            json!({"role": "assistant", "content": "done"}),
+        ];
+        let kept = prune_orphan_tool_calls(out);
+        assert_eq!(kept.len(), 5, "a second tool result was dropped: {kept:?}");
+        assert_eq!(kept_ids(&kept), vec!["call_a", "call_b"]);
+    }
+
+    #[test]
+    fn drops_an_unanswered_assistant_call_and_its_orphans() {
+        let out = vec![
+            json!({"role": "user", "content": "go"}),
+            assistant(&["call_a", "call_b"]),
+            tool("call_a", "A"),
+            json!({"role": "user", "content": "next"}),
+        ];
+        let kept = prune_orphan_tool_calls(out);
+        assert_eq!(kept.len(), 2, "orphan tool result survived: {kept:?}");
+        assert_eq!(kept[1]["role"], "user");
+        assert!(kept_ids(&kept).is_empty());
+    }
+
+    #[test]
+    fn drops_a_stray_tool_result_with_no_call() {
+        let out = vec![
+            json!({"role": "user", "content": "hi"}),
+            tool("call_x", "stray"),
+        ];
+        let kept = prune_orphan_tool_calls(out);
+        assert_eq!(kept.len(), 1);
+        assert!(kept_ids(&kept).is_empty());
+    }
+
+    #[test]
+    fn keeps_two_complete_rounds_apart() {
+        let out = vec![
+            assistant(&["call_a", "call_b"]),
+            tool("call_a", "A"),
+            tool("call_b", "B"),
+            assistant(&["call_c"]),
+            tool("call_c", "C"),
+        ];
+        let kept = prune_orphan_tool_calls(out);
+        assert_eq!(kept.len(), 5, "{kept:?}");
+        assert_eq!(kept_ids(&kept), vec!["call_a", "call_b", "call_c"]);
+    }
 }

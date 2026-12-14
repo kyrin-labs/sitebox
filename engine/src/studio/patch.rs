@@ -106,10 +106,23 @@ pub fn apply_text(text: &str, old: &str, new: &str, expect: usize) -> Result<Str
     }
     let found = text.matches(old).count();
     if found != expect {
-        bail!(
+        let mut msg = format!(
             "anchor occurs {found} time(s), patch says {expect}. Nothing was written — \
              read the region again and re-issue the patch."
         );
+        // A model that quotes from memory misses by one attribute; the closest
+        // real lines let it correct in one round instead of re-reading the file.
+        if found == 0 {
+            let near = nearest_lines(text, old, 3);
+            if !near.is_empty() {
+                msg.push_str("\nNearest real lines:\n");
+                for line in near {
+                    msg.push_str(&line);
+                    msg.push('\n');
+                }
+            }
+        }
+        bail!("{msg}");
     }
     Ok(text.replace(old, new))
 }
@@ -238,6 +251,29 @@ mod tests {
     fn count_mismatch_writes_nothing() {
         let err = apply_text("<p>a</p><p>a</p>", "<p>a</p>", "<p>b</p>", 1).unwrap_err();
         assert!(err.to_string().contains("occurs 2 time(s)"));
+    }
+
+    #[test]
+    fn missing_anchor_shows_the_closest_real_lines() {
+        let page = "<header><nav>menu</nav></header>\n\
+                    <main>\n\
+                      <div class=\"hero\">\n\
+                        <img src=\"/a.jpg\" alt=\"cover\">\n\
+                      </div>\n\
+                    </main>\n";
+        // One attribute off, the way a model quotes a file from memory.
+        let old = "<div class=\"herooo\">";
+        let err = apply_text(page, old, "<div class=\"hero\">", 1).unwrap_err().to_string();
+        assert!(err.contains("occurs 0 time(s)"), "{err}");
+        assert!(err.contains("Nearest real lines"), "{err}");
+        assert!(err.contains("hero"), "{err}");
+    }
+
+    #[test]
+    fn a_missing_anchor_with_nothing_in_common_stays_plain() {
+        let err = apply_text("<p>a</p>\n", "zzz qqq", "x", 1).unwrap_err().to_string();
+        assert!(err.contains("occurs 0 time(s)"), "{err}");
+        assert!(!err.contains("Nearest real lines"), "{err}");
     }
 
     #[test]
