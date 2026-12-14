@@ -217,16 +217,25 @@ async fn list_sites(State(st): State<DashState>) -> Response {
     Json(Value::Array(out)).into_response()
 }
 
+/// Keep the extractor's own status: a body over the 4 MB cap is a 413, not a
+/// malformed request. The deploy smoke gate checks for the former.
+fn json_body_error(rej: axum::extract::rejection::JsonRejection) -> Response {
+    let status = rej.status();
+    let error = if status == StatusCode::PAYLOAD_TOO_LARGE {
+        "body too large"
+    } else {
+        "invalid JSON body"
+    };
+    (status, Json(json!({ "error": error }))).into_response()
+}
+
 async fn upsert_site(
     State(st): State<DashState>,
     body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let Ok(Json(body)) = body else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error":"invalid JSON body"})),
-        )
-            .into_response();
+    let body = match body {
+        Ok(Json(body)) => body,
+        Err(rej) => return json_body_error(rej),
     };
     let Some(id) = body.get("id").and_then(|v| v.as_str()) else {
         return (
@@ -330,12 +339,9 @@ async fn reorder(
     State(st): State<DashState>,
     body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let Ok(Json(body)) = body else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error":"invalid JSON body"})),
-        )
-            .into_response();
+    let body = match body {
+        Ok(Json(body)) => body,
+        Err(rej) => return json_body_error(rej),
     };
     let Some(order) = body.get("order").and_then(|v| v.as_array()) else {
         return (
