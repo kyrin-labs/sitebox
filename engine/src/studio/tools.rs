@@ -6,8 +6,9 @@
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use std::net::{IpAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::patch::PatchSpec;
@@ -699,7 +700,7 @@ pub async fn shared_tool(
         "sols_plan" => tool_plan(st, thread_id, args),
         "sols_search" => web_search(st, args).await,
         "sols_fetch" => web_fetch(st, args).await,
-        "sols_youtube" => youtube(args).await,
+        "sols_youtube" => youtube(st, args).await,
         "sols_steam" => steam(args).await,
         "sols_board" => {
             let notes = super::bee::notes(st, thread_id).await;
@@ -777,7 +778,7 @@ pub async fn execute_unbound(
 /// A real channel sheet: identity from the rendered page, uploads from the
 /// channel's RSS feed (the page itself is a JS shell that no longer ships a
 /// stable video list).
-pub async fn youtube(args: &Value) -> Result<Value> {
+pub async fn youtube(st: &StudioState, args: &Value) -> Result<Value> {
     let raw = args.get("channel").and_then(|v| v.as_str()).unwrap_or("").trim();
     if raw.is_empty() {
         bail!("channel is required, e.g. 9arm or a channel URL");
@@ -788,12 +789,17 @@ pub async fn youtube(args: &Value) -> Result<Value> {
         .unwrap_or(8)
         .clamp(1, 15) as usize;
     let url = if raw.starts_with("http") {
-        raw.to_string()
+        let u = safe_url(&st.root, raw)?;
+        let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+        if !(host == "youtube.com" || host.ends_with(".youtube.com")) {
+            bail!("sols_youtube only reads YouTube channels; got host {host}");
+        }
+        u.to_string()
     } else {
         let h = raw.trim_start_matches('@');
         format!("https://www.youtube.com/@{h}/videos")
     };
-    let dom = shot::dump_dom_at(&url, 1280, 1200).await?;
+    let dom = shot::dump_external_dom(&st.root, &url, 1280, 1200).await?;
 
     let external = dom
         .split("\"externalId\":\"")
@@ -992,8 +998,9 @@ async fn add_asset(st: &StudioState, site: &SiteRef, args: &Value) -> Result<Val
 
     let mut assets = Vec::new();
     let mut errors = Vec::new();
+    let client = safe_client(&st.root)?;
     for (url, name) in &items {
-        match fetch_one_asset(&st.root, site, url, name).await {
+        match fetch_one_asset(&client, &st.root, site, url, name).await {
             Ok(v) => assets.push(v),
             Err(e) => errors.push(json!({"url": url, "error": format!("{e:#}")})),
         }
@@ -1006,15 +1013,25 @@ async fn add_asset(st: &StudioState, site: &SiteRef, args: &Value) -> Result<Val
     }))
 }
 
-async fn fetch_one_asset(root: &std::path::Path, site: &SiteRef, raw: &str, wanted: &str) -> Result<Value> {
+async fn fetch_one_asset(
+    client: &reqwest::Client,
+    root: &std::path::Path,
+    site: &SiteRef,
+    raw: &str,
+    wanted: &str,
+) -> Result<Value> {
     let url = safe_url(root, raw)?;
-    let client = safe_client(root)?;
     let resp = client
         .get(url.clone())
         .send()
         .await
         .with_context(|| format!("fetching {url} failed"))?;
     let status = resp.status();
+    if status.is_redirection() {
+        bail!(
+            "{url} redirected to an address that is not allowed (private, local, or too many hops)"
+        );
+    }
     if !status.is_success() {
         bail!("{url} answered {status}");
     }
@@ -1204,7 +1221,14 @@ fn ip_is_public(ip: IpAddr) -> bool {
                 || v4.is_unspecified()
                 || v4.is_multicast()
                 || o[0] == 0
-                || (o[0] == 100 && (o[1] & 0xc0) == 64))
+                || o[0] >= 240
+                || (o[0] == 100 && (o[1] & 0xc0) == 64) // CGNAT
+                || (o[0] == 198 && (o[1] & 0xfe) == 18) // benchmarking
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 192 && o[1] == 88 && o[2] == 99)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113))
         }
         IpAddr::V6(v6) => {
             // `::ffff:127.0.0.1` reaches loopback exactly like 127.0.0.1 does.
@@ -1215,46 +1239,99 @@ fn ip_is_public(ip: IpAddr) -> bool {
             !(v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                || (s[0] & 0xfe00) == 0xfc00
-                || (s[0] & 0xffc0) == 0xfe80)
+                || (s[0] & 0xfe00) == 0xfc00 // unique local
+                || (s[0] & 0xffc0) == 0xfe80 // link-local
+                || (s[0] & 0xffc0) == 0xfec0 // site-local (deprecated)
+                || (s[0] == 0x0064 && s[1] == 0xff9b) // NAT64
+                || s[0] == 0x2002 // 6to4
+                || (s[0] == 0x2001 && s[1] == 0x0000) // Teredo
+                || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0) // discard
+                || (s[0] == 0x2001 && s[1] == 0x0db8)) // documentation
         }
     }
 }
 
-/// Parse and vet a URL before any request leaves the box. Name lookups happen
-/// here so a DNS name that resolves to the LAN is refused too.
+/// Parse `SOLS_FETCH_ALLOW` entries: `host`, `host:port`, `[v6]:port` or a
+/// bare IPv6 literal. Hosts are stored lowercased without brackets so they
+/// compare directly with URL hosts. The old `rsplit_once(':')` parse silently
+/// turned a bare `::1` into a host named ":" with port 1.
+fn parse_allow(raw: &str) -> Vec<(String, Option<u16>)> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|entry| {
+            let (host, port) = if let Some(rest) = entry.strip_prefix('[') {
+                match rest.split_once(']') {
+                    Some((h, after)) => (
+                        h.to_string(),
+                        after.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()),
+                    ),
+                    None => (entry.to_string(), None),
+                }
+            } else if entry.matches(':').count() == 1 {
+                match entry.rsplit_once(':') {
+                    Some((h, p)) => match p.parse::<u16>() {
+                        Ok(port) => (h.to_string(), Some(port)),
+                        Err(_) => (entry.to_string(), None),
+                    },
+                    None => (entry.to_string(), None),
+                }
+            } else {
+                (entry.to_string(), None)
+            };
+            let host = host
+                .trim_matches(|c| c == '[' || c == ']')
+                .to_ascii_lowercase();
+            (host, port)
+        })
+        .collect()
+}
+
 /// Internal hosts the operator explicitly allows, e.g. a reference site on the
 /// LAN for a study-and-rebuild job. `SOLS_FETCH_ALLOW=127.0.0.1:4610,192.168.1.5`
 /// keeps the SSRF guard intact while unblocking the one address the job needs.
-fn fetch_allowed(root: &std::path::Path, u: &reqwest::Url) -> bool {
-    let raw = config::env_or_file(root, "SOLS_FETCH_ALLOW").unwrap_or_default();
-    let host = u.host_str().unwrap_or("");
-    let port = u.port_or_known_default().unwrap_or(80);
-    raw.split(',')
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .any(|entry| {
-            let (h, p) = match entry.rsplit_once(':') {
-                Some((h, p)) => (h, p.parse::<u16>().ok()),
-                None => (entry, None),
-            };
-            h.eq_ignore_ascii_case(host) && (p.is_none() || p == Some(port))
-        })
+pub(super) fn allow_entries(root: &std::path::Path) -> Vec<(String, Option<u16>)> {
+    parse_allow(&config::env_or_file(root, "SOLS_FETCH_ALLOW").unwrap_or_default())
 }
 
-fn safe_url(root: &std::path::Path, raw: &str) -> Result<reqwest::Url> {
+fn allow_host(allow: &[(String, Option<u16>)], host: &str) -> bool {
+    let h = host.trim_matches(|c| c == '[' || c == ']');
+    allow.iter().any(|(a, _)| a.eq_ignore_ascii_case(h))
+}
+
+pub(super) fn host_port_allowed(
+    allow: &[(String, Option<u16>)],
+    host: &str,
+    port: u16,
+) -> bool {
+    let h = host.trim_matches(|c| c == '[' || c == ']');
+    allow
+        .iter()
+        .any(|(a, p)| a.eq_ignore_ascii_case(h) && (p.is_none() || *p == Some(port)))
+}
+
+fn url_allowed(allow: &[(String, Option<u16>)], u: &reqwest::Url) -> bool {
+    let host = u.host_str().unwrap_or("");
+    let port = u.port_or_known_default().unwrap_or(80);
+    host_port_allowed(allow, host, port)
+}
+
+/// Parse and vet a URL before any request leaves the box. Hostnames are
+/// checked here; their addresses are filtered at connect time in
+/// `resolve_vetted`, so a name that resolves to the LAN — or changes answer
+/// between check and connect — is still refused.
+pub(super) fn vet_url(allow: &[(String, Option<u16>)], raw: &str) -> Result<reqwest::Url> {
     let u = reqwest::Url::parse(raw).with_context(|| format!("not a URL: {raw}"))?;
     if !matches!(u.scheme(), "http" | "https") {
         bail!("only http(s) URLs can be fetched");
     }
-    if fetch_allowed(root, &u) {
+    if url_allowed(allow, &u) {
         return Ok(u);
     }
     let host = u
         .host_str()
         .unwrap_or("")
-        .trim_start_matches('[')
-        .trim_end_matches(']');
+        .trim_matches(|c| c == '[' || c == ']');
     if !host_is_public(host) {
         bail!("refusing to fetch a private or local address");
     }
@@ -1263,28 +1340,79 @@ fn safe_url(root: &std::path::Path, raw: &str) -> Result<reqwest::Url> {
             bail!("refusing to fetch {ip}");
         }
     }
-    if let Ok(addrs) = (host, u.port_or_known_default().unwrap_or(80)).to_socket_addrs() {
-        for a in addrs {
-            if !ip_is_public(a.ip()) {
-                bail!("{host} resolves to a private address ({})", a.ip());
-            }
-        }
-    }
     Ok(u)
 }
 
+pub(super) fn safe_url(root: &std::path::Path, raw: &str) -> Result<reqwest::Url> {
+    vet_url(&allow_entries(root), raw)
+}
+
+/// Resolve a hostname and keep only public addresses unless the operator
+/// explicitly allowed the host. The filtered addresses are the ones actually
+/// connected to, so DNS rebinding cannot turn a public name into loopback.
+pub(super) async fn resolve_vetted(
+    allow: &[(String, Option<u16>)],
+    host: &str,
+) -> Result<Vec<SocketAddr>> {
+    let bare = host.trim_matches(|c| c == '[' || c == ']');
+    let allowed = allow_host(allow, bare);
+    if !allowed && !host_is_public(bare) {
+        bail!("refusing to resolve a private or local host: {bare}");
+    }
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        if !allowed && !ip_is_public(ip) {
+            bail!("refusing to connect to {ip}");
+        }
+        return Ok(vec![SocketAddr::new(ip, 0)]);
+    }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((bare, 0))
+        .await
+        .with_context(|| format!("resolving {bare}"))?
+        .collect();
+    if addrs.is_empty() {
+        bail!("{bare} resolved to no addresses");
+    }
+    let kept: Vec<SocketAddr> = addrs
+        .into_iter()
+        .filter(|a| allowed || ip_is_public(a.ip()))
+        .collect();
+    if kept.is_empty() {
+        bail!("{bare} resolves only to private or local addresses");
+    }
+    Ok(kept)
+}
+
+struct PublicResolver {
+    allow: Vec<(String, Option<u16>)>,
+}
+
+impl reqwest::dns::Resolve for PublicResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let allow = self.allow.clone();
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs = resolve_vetted(&allow, &host).await.map_err(
+                |e| -> Box<dyn std::error::Error + Send + Sync> { format!("{e:#}").into() },
+            )?;
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
 /// The one outbound HTTP client: one timeout, one user agent, one redirect
-/// policy. Every hop of a redirect is vetted with `safe_url`, so a public page
-/// cannot bounce the fetch to loopback, the LAN or the metadata endpoint.
+/// policy. Every redirect hop is vetted, and every hostname resolves through
+/// `PublicResolver`, so loopback, the LAN and the metadata endpoint are refused
+/// at connect time.
 fn safe_client(root: &std::path::Path) -> Result<reqwest::Client> {
-    let root = root.to_path_buf();
+    let allow = allow_entries(root);
     reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .user_agent("SiteBox-Sols/1.0")
+        .dns_resolver(Arc::new(PublicResolver {
+            allow: allow.clone(),
+        }))
         .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() >= 4
-                || safe_url(&root, attempt.url().as_str()).is_err()
-            {
+            if attempt.previous().len() >= 4 || vet_url(&allow, attempt.url().as_str()).is_err() {
                 attempt.stop()
             } else {
                 attempt.follow()
@@ -1320,6 +1448,11 @@ pub async fn web_fetch(st: &StudioState, args: &Value) -> Result<Value> {
         .await
         .with_context(|| format!("fetching {url} failed"))?;
     let status = resp.status();
+    if status.is_redirection() {
+        bail!(
+            "{url} redirected to an address that is not allowed (private, local, or too many hops)"
+        );
+    }
     if !status.is_success() {
         bail!("{url} answered {status}");
     }
@@ -1358,7 +1491,7 @@ pub async fn web_fetch(st: &StudioState, args: &Value) -> Result<Value> {
     // A JS app ships an empty shell; the static text is a few words of title.
     // Render it once instead of fetching the same page again and hoping.
     if is_html && (want_render || text.chars().count() < 400) {
-        match shot::dump_dom(url.as_str()).await {
+        match shot::dump_external_dom(&st.root, url.as_str(), 1280, 900).await {
             Ok(dom) => {
                 let page = html_to_text(&dom);
                 if page.chars().count() > text.chars().count() {
@@ -2857,7 +2990,7 @@ mod page_tests {
 
 #[cfg(test)]
 mod ssrf_tests {
-    use super::{ip_is_public, safe_url};
+    use super::{ip_is_public, parse_allow, resolve_vetted, safe_url};
     use std::net::IpAddr;
     use std::path::Path;
 
@@ -2880,6 +3013,37 @@ mod ssrf_tests {
         assert!(!ip_is_public(ip("::ffff:192.168.1.1")));
         assert!(ip_is_public(ip("1.1.1.1")));
         assert!(ip_is_public(ip("2606:4700:4700::1111")));
+    }
+
+    #[test]
+    fn blocks_nat64_and_reserved_ranges() {
+        assert!(!ip_is_public(ip("240.0.0.1")));
+        assert!(!ip_is_public(ip("198.18.5.1")));
+        assert!(!ip_is_public(ip("192.0.2.10")));
+        assert!(!ip_is_public(ip("64:ff9b::7f00:1")));
+        assert!(!ip_is_public(ip("2002:7f00:1::")));
+        assert!(!ip_is_public(ip("2001:db8::1")));
+        assert!(!ip_is_public(ip("fec0::1")));
+    }
+
+    #[test]
+    fn allowlist_entries_parse_ipv6_and_ports() {
+        let a = parse_allow("example.com, 127.0.0.1:4610 , [::1]:8080, ::1");
+        assert_eq!(a[0], ("example.com".to_string(), None));
+        assert_eq!(a[1], ("127.0.0.1".to_string(), Some(4610)));
+        assert_eq!(a[2], ("::1".to_string(), Some(8080)));
+        assert_eq!(a[3], ("::1".to_string(), None));
+    }
+
+    #[tokio::test]
+    async fn resolve_refuses_private_names_and_literals() {
+        let none: Vec<(String, Option<u16>)> = Vec::new();
+        assert!(resolve_vetted(&none, "127.0.0.1").await.is_err());
+        assert!(resolve_vetted(&none, "localhost").await.is_err());
+        assert!(resolve_vetted(&none, "::1").await.is_err());
+        // An allowlisted host is let through even though it is loopback.
+        let allow = vec![("127.0.0.1".to_string(), Some(4610))];
+        assert!(resolve_vetted(&allow, "127.0.0.1").await.is_ok());
     }
 
     #[test]

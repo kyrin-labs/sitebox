@@ -258,7 +258,7 @@ impl agent::Host for BeeHost<'_> {
         match name {
             "sols_search" => tools::web_search(self.st, &args).await,
             "sols_fetch" => tools::web_fetch(self.st, &args).await,
-            "sols_youtube" => tools::youtube(&args).await,
+            "sols_youtube" => tools::youtube(self.st, &args).await,
             "sols_steam" => tools::steam(&args).await,
             "sols_design_index" => Ok(super::design::list(self.st)),
             "sols_skills" => tools::tool_skills(),

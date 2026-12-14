@@ -212,35 +212,72 @@ pub fn diff_hunk(before: &str, after: &str) -> (String, Stat) {
     (out, Stat { added, removed })
 }
 
-/// Lines that share the most words with a missing anchor. A model that quotes
-/// text from memory misses by one attribute; showing the nearest real lines
-/// lets it correct in one round instead of re-reading the file.
+/// Lines closest to a missing anchor. Character trigrams beat whole-word
+/// matching here: a model that misquotes one attribute still shares almost
+/// every trigram with the real line, while lines that merely share a tag name
+/// (`div`, `section`, `class`) do not. Returns a contiguous window containing
+/// the best line, with each line capped so a minified file cannot flood the
+/// context.
 pub fn nearest_lines(haystack: &str, needle: &str, n: usize) -> Vec<String> {
-    let words: std::collections::HashSet<&str> = needle
-        .split(|c: char| c.is_whitespace() || "\"'<>=".contains(c))
-        .filter(|w| w.chars().count() >= 3)
-        .collect();
-    if words.is_empty() {
+    if n == 0 {
         return Vec::new();
     }
-    let mut scored: Vec<(usize, usize, &str)> = haystack
-        .lines()
+    let grams = trigrams(&needle.to_lowercase());
+    if grams.is_empty() {
+        return Vec::new();
+    }
+    let lines: Vec<&str> = haystack.lines().collect();
+    let mut best: Option<(usize, usize)> = None;
+    for (i, line) in lines.iter().enumerate() {
+        let line_grams = trigrams(&line.to_lowercase());
+        let hits = grams.intersection(&line_grams).count();
+        // Jaccard-like ratio (integer, per mille): a long line that merely
+        // shares `<div class="` must not outscore a short near-exact match.
+        let union = grams.len() + line_grams.len() - hits;
+        let score = if hits > 0 && union > 0 {
+            hits * 1000 / union
+        } else {
+            0
+        };
+        if score > 0 && best.map(|(b, _)| score > b).unwrap_or(true) {
+            best = Some((score, i));
+        }
+    }
+    let Some((_, idx)) = best else {
+        return Vec::new();
+    };
+    let want = n.max(1);
+    let start = idx.saturating_sub(want / 2);
+    let end = (start + want).min(lines.len());
+    let start = if end - start < want {
+        end.saturating_sub(want)
+    } else {
+        start
+    };
+    lines[start..end]
+        .iter()
         .enumerate()
-        .map(|(i, line)| {
-            let hits = words
-                .iter()
-                .filter(|w| line.contains(**w))
-                .count();
-            (hits, i, line)
-        })
-        .filter(|(hits, _, _)| *hits > 0)
-        .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    scored
-        .into_iter()
-        .take(n)
-        .map(|(_, i, line)| format!("{}: {}", i + 1, line.trim()))
+        .map(|(off, line)| format!("{}: {}", start + off + 1, clip_line(line.trim(), 300)))
         .collect()
+}
+
+fn trigrams(s: &str) -> std::collections::HashSet<[char; 3]> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = std::collections::HashSet::new();
+    for w in chars.windows(3) {
+        out.insert([w[0], w[1], w[2]]);
+    }
+    out
+}
+
+fn clip_line(line: &str, max: usize) -> String {
+    if line.chars().count() <= max {
+        line.to_string()
+    } else {
+        let mut s: String = line.chars().take(max).collect();
+        s.push('…');
+        s
+    }
 }
 
 #[cfg(test)]
@@ -274,6 +311,35 @@ mod tests {
         let err = apply_text("<p>a</p>\n", "zzz qqq", "x", 1).unwrap_err().to_string();
         assert!(err.contains("occurs 0 time(s)"), "{err}");
         assert!(!err.contains("Nearest real lines"), "{err}");
+    }
+
+    #[test]
+    fn a_typo_picks_the_real_line_not_the_first_lookalike() {
+        let page = "<section class=\"first\">one</section>\n\
+                    <section class=\"second\">two</section>\n\
+                    <section class=\"pricing\">three</section>\n";
+        // One character off in the attribute value. Whole-word scoring ties all
+        // three sections; the trigram score must land on the real one.
+        let near = nearest_lines(page, "<section class=\"priceing\">", 1);
+        assert_eq!(near.len(), 1, "{near:?}");
+        assert!(near[0].starts_with("3:"), "{near:?}");
+        assert!(near[0].contains("pricing"), "{near:?}");
+    }
+
+    #[test]
+    fn nearest_lines_returns_one_contiguous_window() {
+        let page = "alpha\nbravo\ncharlie\ndelta\necho\nfoxtrot\n";
+        let near = nearest_lines(page, "charlie", 3);
+        assert_eq!(near, vec!["2: bravo", "3: charlie", "4: delta"]);
+    }
+
+    #[test]
+    fn a_minified_line_is_clipped() {
+        let long = format!("<div class=\"x\">{}</div>", "a".repeat(2000));
+        let near = nearest_lines(&long, "<div class=\"x\">", 3);
+        assert_eq!(near.len(), 1);
+        assert!(near[0].chars().count() < 340, "{}", near[0].chars().count());
+        assert!(near[0].ends_with('…'), "{}", near[0]);
     }
 
     #[test]
