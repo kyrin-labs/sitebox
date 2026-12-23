@@ -101,8 +101,9 @@ export SOLS_WIDGET=0                          # optional: hide the site launcher
 ```
 
 The model endpoint, model name and API key live in **Studio settings** in the
-panel. The key is write-only from the browser: the API reports `has_key`, never
-the value, and the file is written `0600`.
+panel, or in `AI_BASE_URL`, `AI_MODEL` and `AI_API_KEY` (environment or `.env`,
+which override the file). The key is write-only from the browser: the API
+reports `has_key`, never the value, and `settings.json` is written `0600`.
 
 ### What it can do
 
@@ -174,11 +175,14 @@ The answer is cached per endpoint + model in `vision.json`.
 | `POST` | `/api/studio/threads/:id/mode` | Switch a thread between ask and all-in |
 | `GET` | `/api/studio/threads/:id/timings` | Per-round timing for the thread |
 | `GET` | `/api/studio/uploads/:thread/:file` | Serve an attachment back to the panel |
+| `GET` | `/api/studio/sites/:id/outline` | Source files + HTML outline (`?path=` for one file) |
+| `GET` | `/api/studio/sites/:id/history` | Snapshots and recent patches for the site |
+| `GET` | `/api/studio/shots/:site/:file` | Serve a saved screenshot |
 | `POST` | `/api/studio/patches/:id/apply` · `/api/studio/sites/:id/undo` | Apply / restore |
 
-Runtime state lives in `dashboard/data/studio/`: `threads/`, `patches/`,
-`snapshots/`, `shots/`, `stage/`, `uploads/`, plus `settings.json`, `vision.json`,
-`design.json` and `audit.jsonl`.
+Runtime state lives in `dashboard/data/studio/`: `threads/` (including
+`timings.jsonl`), `patches/`, `snapshots/`, `shots/`, `stage/`, `uploads/`, plus
+`settings.json`, `vision.json`, `design.json`, `audit.jsonl` and `sid`.
 
 ## Adding a site
 
@@ -240,7 +244,7 @@ screenshots; `?keep=1` keeps the folder and its conversations.
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| `GET` | `/api/sites` | List sites (`_running`, `_stale`, `_manifest`, `_logLines`, `_favicon`) |
+| `GET` | `/api/sites` | List sites (`_running`, `_stale`, `_manifest`, `_serve`, `_logLines`, `_favicon`, `_faviconSource`, `_unregistered`) |
 | `POST` | `/api/sites` | Add or update (validates id, name, unique port) |
 | `POST` | `/api/sites/reorder` | Persist card order |
 | `DELETE` | `/api/sites/:id` | Stop, delete the folder, remove the entry (`?keep=1` keeps files) |
@@ -311,6 +315,7 @@ chmod +x .githooks/pre-commit
 | 4600–4699 | Publishing |
 | 4700–4799 | Widgets |
 | 4800–4899 | Experimental / auto-detected |
+| 4900–5899 | Internal loopback ports for `serve = "node"` children (public traffic goes through the engine proxy) |
 
 ## Icons
 
@@ -327,7 +332,8 @@ ignored. Otherwise it renders a Lucide icon — `globe`, `book`, `clock`, `code`
 
 ```bash
 cd engine
-cargo test                 # 41 unit tests, no network or model required
+cargo test                 # 56 unit tests, no network or model required
+grep -rE '#\[(tokio::)?test\]' src | wc -l   # recount (currently 56: 54 #[test] + 2 #[tokio::test])
 python3 ../scripts/studio-e2e.py   # 90 checks against a mock model (port 4811)
 sitebox self-test          # negative controls: every check fails on a broken fixture
 ```
@@ -353,8 +359,9 @@ gate is the network, not a login page.
 What follows from that:
 
 * A LAN visitor can do anything you can do — plan the network accordingly.
-* `serve = "node"` children bind `127.0.0.1` and are reached through the engine's
-  proxy; `static` and `proxy` sites bind `0.0.0.0` on their manifest port.
+* `serve = "node"` children bind `127.0.0.1` on a private port from
+  4900–5899 and are reached through the engine's proxy on the manifest port;
+  `static` and `proxy` sites bind `0.0.0.0` on their manifest port.
 * Request bodies are capped at 4 MB, except `/api/studio/chat` at 48 MB so four
   8 MB images fit after base64 encoding. Without a cap, one oversized POST would
   take down the dashboard and every site in the same process.

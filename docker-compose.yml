@@ -8,10 +8,9 @@ services:
     # Reap the site processes the supervisor spawns (serve = "node" sites).
     init: true
     # Run as the host's own uid/gid. Two reasons, both operational:
-    #   * every file the dashboard or a site writes lands as the host user, so the
-    #     host-side token CLI (the lock-out recovery path) can always write
-    #     dashboard/data/tokens.json — as root it would flip to root:600 on the
-    #     first atomic rename and the CLI would get EACCES;
+    #   * every runtime file the engine or a site writes (Studio settings, uploads,
+    #     audit log, registry) lands owned by the host user, so backups and host
+    #     tooling can read or restore it without root-owned files in the way;
     #   * no more root-owned uploads/data files mixed into sites/.
     # Anything already created as root needs a one-time chown sweep with the
     # container stopped (see scripts/sitebox-deploy.sh).
