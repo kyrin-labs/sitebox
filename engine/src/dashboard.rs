@@ -1290,6 +1290,19 @@ async fn static_ui_file(st: &DashState, req: Request) -> Response {
 pub async fn serve(port: u16, state: DashState) -> Result<()> {
     // The site listeners use this to point the injected launcher at us.
     crate::serve::set_dashboard_port(port);
+    // Restore the persisted running set before the API answers, so a container
+    // restart brings the sites back without a separate deploy step.
+    for r in state.sup.reconcile().await {
+        match (r.ok, r.action) {
+            (true, "started") => {
+                eprintln!("  restored {} on port {}", r.id, r.port);
+            }
+            (false, _) => {
+                eprintln!("  could not restore {}: {}", r.id, r.message);
+            }
+            _ => {}
+        }
+    }
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
     eprintln!("\n  SiteBox Dashboard (rust)  →  http://localhost:{port}\n");

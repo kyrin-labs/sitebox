@@ -5,6 +5,7 @@ node_modules
 **/node_modules
 *.log
 dashboard/data/*.tmp
+dashboard/data/running.json
 engine/target
 logs
 docs

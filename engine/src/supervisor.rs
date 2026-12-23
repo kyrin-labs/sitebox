@@ -7,8 +7,8 @@
 //! dashboard restart no longer loses the reason a site died.
 
 use anyhow::{bail, Context, Result};
-use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -20,6 +20,28 @@ use crate::serve::{self, ServeState};
 use crate::util;
 
 pub const LOG_LIMIT: usize = 500;
+/// The desired running set, replayed by `siteboxd` on startup. Runtime state:
+/// lives under the mounted data dir but is never committed.
+pub const RUNNING_STATE_REL: &str = "dashboard/data/running.json";
+const RUNNING_STATE_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct RunningState {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    sites: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReconcileOutcome {
+    pub id: String,
+    pub ok: bool,
+    /// `started`, `already-running`, or `failed`.
+    pub action: &'static str,
+    pub message: String,
+    pub port: u16,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LogLine {
@@ -58,6 +80,7 @@ pub struct Supervisor {
     pub root: PathBuf,
     inner: Arc<Mutex<HashMap<String, Running>>>,
     logs: Arc<Mutex<HashMap<String, VecDeque<LogLine>>>>,
+    state_lock: Mutex<()>,
     client: reqwest::Client,
 }
 
@@ -67,10 +90,45 @@ impl Supervisor {
             root: root.into(),
             inner: Arc::new(Mutex::new(HashMap::new())),
             logs: Arc::new(Mutex::new(HashMap::new())),
+            state_lock: Mutex::new(()),
             client: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(3))
                 .build()
                 .unwrap_or_default(),
+        }
+    }
+
+    /// Ids the operator left running, in stable order.
+    pub fn desired_running_ids(&self) -> Vec<String> {
+        load_running_state(&self.root).sites
+    }
+
+    async fn remember_running(&self, id: &str) {
+        let _guard = self.state_lock.lock().await;
+        let mut state = load_running_state(&self.root);
+        if state.sites.iter().any(|s| s == id) {
+            return;
+        }
+        state.version = RUNNING_STATE_VERSION;
+        state.sites.push(id.to_string());
+        state.sites.sort();
+        state.sites.dedup();
+        if let Err(e) = save_running_state(&self.root, &state) {
+            eprintln!("persist running state: {e:#}");
+        }
+    }
+
+    async fn forget_running(&self, id: &str) {
+        let _guard = self.state_lock.lock().await;
+        let mut state = load_running_state(&self.root);
+        let before = state.sites.len();
+        state.sites.retain(|s| s != id);
+        if state.sites.len() == before {
+            return;
+        }
+        state.version = RUNNING_STATE_VERSION;
+        if let Err(e) = save_running_state(&self.root, &state) {
+            eprintln!("persist running state: {e:#}");
         }
     }
 
@@ -146,6 +204,7 @@ impl Supervisor {
     pub async fn start(&self, m: &Manifest) -> Result<StartResult> {
         let id = &m.site.id;
         if self.is_running(id).await {
+            self.remember_running(id).await;
             return Ok(StartResult {
                 ok: true,
                 message: "already running".into(),
@@ -240,15 +299,18 @@ impl Supervisor {
                 );
 
                 match self.wait_ready(m.site.port, 4_000).await {
-                    Ok(()) => Ok(StartResult {
-                        ok: true,
-                        message: "started and verified".into(),
-                        pid: Some(std::process::id()),
-                        port: m.site.port,
-                        verified: true,
-                        hint: None,
-                        logs: vec![],
-                    }),
+                    Ok(()) => {
+                        self.remember_running(id).await;
+                        Ok(StartResult {
+                            ok: true,
+                            message: "started and verified".into(),
+                            pid: Some(std::process::id()),
+                            port: m.site.port,
+                            verified: true,
+                            hint: None,
+                            logs: vec![],
+                        })
+                    }
                     Err(e) => {
                         let _ = self.stop(id).await;
                         Ok(StartResult {
@@ -333,16 +395,26 @@ impl Supervisor {
                         kind: Kind::Node(child, proxy),
                     },
                 );
-                match self.wait_ready(m.site.port, 6_000).await {
-                    Ok(()) => Ok(StartResult {
-                        ok: true,
-                        message: "started and verified".into(),
-                        pid,
-                        port: m.site.port,
-                        verified: true,
-                        hint: None,
-                        logs: vec![],
-                    }),
+                // The public port is bound by our proxy, so waiting only on it
+                // would report success even when the node child never listened.
+                // Require the private listener first, then the public proxy.
+                let ready = match self.wait_ready(internal, 6_000).await {
+                    Ok(()) => self.wait_ready(m.site.port, 1_000).await,
+                    Err(e) => Err(e),
+                };
+                match ready {
+                    Ok(()) => {
+                        self.remember_running(id).await;
+                        Ok(StartResult {
+                            ok: true,
+                            message: "started and verified".into(),
+                            pid,
+                            port: m.site.port,
+                            verified: true,
+                            hint: None,
+                            logs: vec![],
+                        })
+                    }
                     Err(e) => {
                         let tail = self.logs(id, 20).await;
                         let _ = self.stop(id).await;
@@ -417,18 +489,21 @@ impl Supervisor {
     }
 
     pub async fn stop(&self, id: &str) -> Result<()> {
+        self.forget_running(id).await;
         let running = self.inner.lock().await.remove(id);
         match running {
             None => Ok(()),
-            Some(mut r) => {
-                match &mut r.kind {
+            Some(r) => {
+                match r.kind {
                     Kind::Task(h) => {
                         h.abort();
+                        let _ = h.await;
                         self.append_log(id, "sys", "stopped (static listener)")
                             .await;
                     }
-                    Kind::Node(c, h) => {
+                    Kind::Node(mut c, h) => {
                         h.abort();
+                        let _ = h.await;
                         if let Some(pid) = c.id() {
                             unsafe { libc::kill(pid as i32, libc::SIGTERM) };
                         }
@@ -446,7 +521,7 @@ impl Supervisor {
                         }
                         self.append_log(id, "sys", "stopped (node + proxy)").await;
                     }
-                    Kind::Child(c) => {
+                    Kind::Child(mut c) => {
                         if let Some(pid) = c.id() {
                             unsafe { libc::kill(pid as i32, libc::SIGTERM) };
                         }
@@ -470,6 +545,57 @@ impl Supervisor {
         }
     }
 
+    /// Bring back the persisted running set, idempotently. Called once when
+    /// the dashboard starts; sites already up are left alone, and a missing
+    /// state file (fresh install) starts nothing.
+    pub async fn reconcile(&self) -> Vec<ReconcileOutcome> {
+        let mut out = Vec::new();
+        for id in self.desired_running_ids() {
+            if self.is_running(&id).await {
+                let port = load_manifest(&self.root, &id)
+                    .map(|m| m.site.port)
+                    .unwrap_or(0);
+                out.push(ReconcileOutcome {
+                    id,
+                    ok: true,
+                    action: "already-running",
+                    message: "already running".into(),
+                    port,
+                });
+                continue;
+            }
+            match load_manifest(&self.root, &id) {
+                Ok(m) => {
+                    let port = m.site.port;
+                    match self.start(&m).await {
+                        Ok(r) => out.push(ReconcileOutcome {
+                            id,
+                            ok: r.ok,
+                            action: if r.ok { "started" } else { "failed" },
+                            message: r.message,
+                            port,
+                        }),
+                        Err(e) => out.push(ReconcileOutcome {
+                            id,
+                            ok: false,
+                            action: "failed",
+                            message: format!("{e:#}"),
+                            port,
+                        }),
+                    }
+                }
+                Err(e) => out.push(ReconcileOutcome {
+                    id,
+                    ok: false,
+                    action: "failed",
+                    message: format!("cannot load manifest: {e:#}"),
+                    port: 0,
+                }),
+            }
+        }
+        out
+    }
+
     pub async fn restart(&self, m: &Manifest) -> Result<StartResult> {
         self.stop(&m.site.id).await?;
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
@@ -484,6 +610,44 @@ impl Supervisor {
             Err(_) => serde_json::json!({ "online": false, "status": 0 }),
         }
     }
+}
+
+fn load_running_state(root: &Path) -> RunningState {
+    let p = root.join(RUNNING_STATE_REL);
+    let raw = match std::fs::read_to_string(&p) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return RunningState::default(),
+        Err(e) => {
+            eprintln!("running state {} unreadable: {e}", p.display());
+            return RunningState::default();
+        }
+    };
+    match serde_json::from_str::<RunningState>(&raw) {
+        Ok(mut state) => {
+            let mut seen = BTreeSet::new();
+            state.sites.retain(|id| !id.is_empty() && seen.insert(id.clone()));
+            state.sites.sort();
+            state
+        }
+        Err(e) => {
+            eprintln!(
+                "running state {} is invalid ({e}); ignoring it",
+                p.display()
+            );
+            RunningState::default()
+        }
+    }
+}
+
+fn save_running_state(root: &Path, state: &RunningState) -> Result<()> {
+    let p = root.join(RUNNING_STATE_REL);
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = p.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(state)? + "\n")?;
+    std::fs::rename(&tmp, &p)?;
+    Ok(())
 }
 
 fn crash_hint(lines: &[LogLine]) -> String {
@@ -559,6 +723,156 @@ mod tests {
         assert_eq!(m.site.serve, "node");
         assert!(m.public_dir(&root).is_dir());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("sbx-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("dashboard/data")).unwrap();
+        root
+    }
+
+    fn free_port() -> u16 {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    fn write_site(root: &Path, id: &str, port: u16, serve: &str) {
+        let dir = root.join("sites").join(id);
+        std::fs::create_dir_all(dir.join("public")).unwrap();
+        std::fs::write(dir.join("public/index.html"), "<h1>hello from static</h1>").unwrap();
+        if serve == "node" {
+            std::fs::write(
+                dir.join("server.js"),
+                r#"const http = require("http");
+const port = Number(process.env.PORT);
+const host = process.env.HOST || "127.0.0.1";
+http.createServer((req, res) => {
+  res.writeHead(200, {"content-type": "text/plain"});
+  res.end("restored:" + req.url);
+}).listen(port, host);
+"#,
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            dir.join("sitebox.toml"),
+            format!(
+                r#"schema = 1
+[site]
+id = "{id}"
+name = "Demo"
+port = {port}
+path = "sites/{id}"
+serve = "{serve}"
+"#
+            ),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn reconcile_on_fresh_install_starts_nothing() {
+        let root = temp_root("fresh-reconcile");
+        let sup = Supervisor::new(root.clone());
+        assert!(sup.reconcile().await.is_empty());
+        assert!(sup.running_ids().await.is_empty());
+        assert!(!root.join(RUNNING_STATE_REL).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn reconcile_restores_static_site_and_is_idempotent() {
+        let root = temp_root("static-reconcile");
+        let port = free_port();
+        write_site(&root, "demo", port, "static");
+        let m = load_manifest(&root, "demo").unwrap();
+        let sup = Supervisor::new(root.clone());
+        let started = sup.start(&m).await.unwrap();
+        assert!(started.ok, "{}", started.message);
+        assert_eq!(sup.desired_running_ids(), vec!["demo".to_string()]);
+
+        let persisted = std::fs::read_to_string(root.join(RUNNING_STATE_REL)).unwrap();
+        sup.stop("demo").await.unwrap();
+        assert!(sup.desired_running_ids().is_empty());
+        if let Ok(after_stop) = std::fs::read_to_string(root.join(RUNNING_STATE_REL)) {
+            assert!(!after_stop.contains("\"demo\""), "{after_stop}");
+        }
+
+        // A container restart kills the listener but leaves the mounted state.
+        std::fs::write(root.join(RUNNING_STATE_REL), persisted).unwrap();
+        let sup2 = Supervisor::new(root.clone());
+        let out = sup2.reconcile().await;
+        assert_eq!(out.len(), 1);
+        assert!(out[0].ok, "{}", out[0].message);
+        assert_eq!(out[0].action, "started");
+        assert_eq!(sup2.running_ids().await, vec!["demo".to_string()]);
+        let body = sup2
+            .client
+            .get(format!("http://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(body.contains("hello from static"), "{body}");
+
+        let again = sup2.reconcile().await;
+        assert_eq!(again.len(), 1);
+        assert!(again[0].ok);
+        assert_eq!(again[0].action, "already-running");
+        sup2.stop("demo").await.unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn reconcile_restores_node_site_and_keeps_logs() {
+        let root = temp_root("node-reconcile");
+        let port = free_port();
+        write_site(&root, "api", port, "node");
+        let m = load_manifest(&root, "api").unwrap();
+        let sup = Supervisor::new(root.clone());
+        let started = sup.start(&m).await.unwrap();
+        assert!(started.ok, "{}", started.message);
+        assert_eq!(sup.desired_running_ids(), vec!["api".to_string()]);
+
+        let state_path = root.join(RUNNING_STATE_REL);
+        let persisted = std::fs::read_to_string(&state_path).unwrap();
+        sup.stop("api").await.unwrap();
+        // Simulate a container restart: processes die, mounted state survives.
+        std::fs::write(&state_path, persisted).unwrap();
+
+        let sup2 = Supervisor::new(root.clone());
+        let out = sup2.reconcile().await;
+        assert_eq!(out.len(), 1);
+        assert!(out[0].ok, "{}", out[0].message);
+        assert_eq!(out[0].action, "started");
+        assert!(sup2.is_running("api").await);
+        let resp = sup2
+            .client
+            .get(format!("http://127.0.0.1:{port}/api/notes"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.text().await.unwrap(), "restored:/api/notes");
+
+        let log_file = root.join("logs/api.jsonl");
+        let before = std::fs::read_to_string(&log_file).unwrap();
+        let starts_before = before.matches("--- start on port").count();
+        assert_eq!(starts_before, 2, "start lines should append across restart");
+
+        let again = sup2.reconcile().await;
+        assert_eq!(again.len(), 1);
+        assert!(again[0].ok);
+        assert_eq!(again[0].action, "already-running");
+        let after = std::fs::read_to_string(&log_file).unwrap();
+        assert_eq!(after.matches("--- start on port").count(), starts_before);
+
+        sup2.stop("api").await.unwrap();
+        assert!(sup2.desired_running_ids().is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

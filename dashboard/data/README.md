@@ -22,6 +22,14 @@ git restore --staged dashboard/data/sites.json
 git checkout -- dashboard/data/sites.json
 ```
 
+## Never commit `running.json`
+
+`dashboard/data/running.json` is the **desired running set** — the sites that
+were started and not explicitly stopped. The supervisor rewrites it on every
+start/stop (atomically) and `siteboxd` replays it on startup so container or
+process restarts bring those sites back. It is gitignored: a fresh clone has no
+file, so nothing is started until an operator starts a site.
+
 ## Personal sites are also private
 
 The repository ships two example sites. Everything else under `sites/` is

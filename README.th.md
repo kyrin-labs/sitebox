@@ -63,6 +63,7 @@ dashboard/data/       ← registry และข้อมูลตอนรัน
 - `sitebox.toml` อ่านด้วยเครื่องได้ มี JSON Schema (`sitebox schema`)
 - ชุดตรวจที่ id คงที่ (`SB001` ถึง `SB107`) พร้อม `self-test` ที่พิสูจน์ว่าทุก guard ล้มได้จริง
 - `ok:true` ตอน start ออกให้ก็ต่อเมื่อพอร์ตเปิดอยู่จริง
+- คืนเว็บที่รันอยู่หลังรีสตาร์ต: เก็บ desired running set ไว้ใน `dashboard/data/running.json` แล้ว `siteboxd` reconcile ตอน startup ก่อน API ตอบ
 - log 500 บรรทัดล่าสุดในหน่วยความจำ และเก็บลง `logs/<id>.jsonl`
 - pipeline จำ fingerprint ขั้นตอนที่ไม่เปลี่ยนจะไม่รันซ้ำ
 - รูปถูกแปลงเป็น WebP ครั้งเดียว ลดขนาดเท่านั้น ไม่มีการครอป `dims.json` เขียนจากไฟล์ที่ส่งจริง

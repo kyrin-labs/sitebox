@@ -49,6 +49,9 @@ echo "snapshot: ${SNAPSHOT##*/}"
 mkdir -p "${WORK}/app/dashboard"
 cp -a "${SNAPSHOT}/sites" "${WORK}/app/sites"
 cp -a "${SNAPSHOT}/dashboard-data" "${WORK}/app/dashboard/data"
+# The snapshot carries the production desired running set. A drill must not
+# start those sites on production ports; it is only checking the data copy.
+rm -f "${WORK}/app/dashboard/data/running.json" "${WORK}/app/dashboard/data/running.json.tmp"
 
 ( exec "${BIN}" --root "${WORK}/app" --port "${DASH_PORT}" --ui "${UI}" > "${WORK}/dash.log" 2>&1 ) &
 DASH_PID=$!

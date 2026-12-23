@@ -29,11 +29,12 @@ not which site broke.
 | `docker compose up -d` | Yes — `restart: unless-stopped` is already in `docker-compose.yml` | **Preferred** |
 | A systemd unit | Yes | Fine |
 
-Even under Docker, **sites themselves still do not auto-start**: the running map is in memory. After a
-reboot, bring the dashboard up and then `POST :id/start` for each site (or use the dashboard UI).
+Under Docker the sites come back with the dashboard: `siteboxd` persists the desired running set in
+`dashboard/data/running.json` on every start/stop and reconciles it on startup, before `/api/sites`
+answers. A fresh install has no state file and starts nothing; a site you stopped stays stopped.
 
-Related: restarting the dashboard does **not** kill orphan site processes — the dashboard only tracks
-what it spawned this run. An orphan is the usual cause of `EADDRINUSE` on a port the API says is free.
+Related: restarting the dashboard does **not** kill orphan site processes it did not record — an orphan
+not in the running state is the usual cause of `EADDRINUSE` on a port the API says is free.
 
 ## Environment facts that change what you can run where
 
@@ -255,7 +256,7 @@ accepted by `POST /api/sites`.
 
 - New folders in `sites/` with a `sitebox.toml` are auto-detected on the next API request and keep the port declared in the manifest. Legacy folders with only a `server.js` are also detected and get a port from 4800 upward.
 - The `url` field stores `localhost`; the dashboard replaces the host for "Open" links.
-- Sites do **not** auto-start after a machine or Docker restart. After reboot, start them via `POST :id/start` (or the dashboard UI). The dashboard itself restarts with `restart: unless-stopped` in `docker-compose.yml` — see [Keeping it alive](#keeping-it-alive--a-bare-node-process-will-die-silently).
+- `siteboxd` restores the desired running set from `dashboard/data/running.json` on startup (every `start` adds, every `stop` removes; fresh installs start nothing). The dashboard itself restarts with `restart: unless-stopped` in `docker-compose.yml` — see [Keeping it alive](#keeping-it-alive--a-bare-node-process-will-die-silently).
 - A site can be `online: true` and still be wrong. Health proves a file was served, not that it is the right file — a partial deploy serves 200 for the page and 404 for every image on it.
 - Full failure playbook: `references/troubleshooting.md`.
 - Build quality rules: `sitebox-create` (+ its performance reference) and `sitebox-design`.
