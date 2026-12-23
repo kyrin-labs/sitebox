@@ -68,9 +68,11 @@ A page is finished when all of this is true, not when the HTML exists:
 
 - `sitebox_check` green (no fail; skips are explained).
 - `sitebox_verify` green on a running site.
-- `sitebox_probe` at width 500 on **every route you touched, in one call**:
-  `overflow` empty, `clipped` empty, `small_text` empty.
-- A screenshot at 1440 and one at 500 looked at, not just captured.
+- `sitebox_probe` with `widths: [375, 500, 1440]` on **every route you touched, in one call**:
+  `overflow` empty, `clipped` empty, `small_text` empty at every width.
+- `sitebox_shot` at 1440 and 500 in one round, and the attached screenshots
+  looked at, not just captured. If vision is unavailable the result says so;
+  fall back to the probe numbers.
 - The primary interaction exercised: a filter filters, a tab switches, a form
   submits, a search returns and clears an empty state.
 - The report names the port, the pages, the check counts, and the one thing
@@ -210,9 +212,9 @@ Before the first patch:
 
 Before reporting:
 - [ ] `check` + `verify` green.
-- [ ] probe at 500 for all changed routes in one call: no overflow, no clipped,
-      nothing under 12px.
-- [ ] Looked at 1440 and 500 screenshots.
+- [ ] probe with `widths: [375, 500, 1440]` for all changed routes in one call:
+      no overflow, no clipped, nothing under 12px at any width.
+- [ ] Looked at 1440 and 500 screenshots (or vision unavailable noted).
 - [ ] The report is 3-6 lines: what changed, what the numbers say, one next step.
 
 ## 11. Never

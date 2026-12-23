@@ -112,8 +112,8 @@ reports `has_key`, never the value, and `settings.json` is written `0600`.
 |------|---------|
 | `sitebox_propose_patch` | Exact-substring edit (or `create`) with `count`; staged, checked, queued or applied |
 | `sitebox_new_page` | New page from the site's shell + sections |
-| `sitebox_probe` | Render up to 6 routes at one width (default 375, max 1440) and report overflow/clipped/small text |
-| `sitebox_shot` · `sitebox_check` · `sitebox_verify` | Screenshot, static checks, HTTP checks |
+| `sitebox_probe` | Render up to 6 routes across up to 4 widths (e.g. `[375, 500, 1440]`; single `width` default 375, max 1440) and report overflow/clipped/small text |
+| `sitebox_shot` · `sitebox_check` · `sitebox_verify` | Screenshot (attached to the model when it has vision, otherwise an operator URL), static checks, HTTP checks |
 | `sols_create_site` · `sols_rename_site` | Create a site from the conversation; rename manifest + dashboard card |
 | `sols_bee` | 1–4 read-only workers with their own briefs and a shared board |
 | `sols_search` · `sols_fetch` · `sols_youtube` · `sols_steam` · `sols_asset` | Real data and images |
@@ -131,6 +131,12 @@ model as image parts next to the text. If the configured model cannot read
 images, the turn is refused before anything is written: `400 vision_unsupported`
 with the model name, or `503 vision_unknown` when the endpoint cannot be probed.
 The answer is cached per endpoint + model in `vision.json`.
+
+Sols screenshots use the same vision check: `sitebox_shot` attaches the PNG to
+the tool result (max four images per round, 8 MB each) when vision is supported,
+and falls back to the operator URL plus `sitebox_probe` numbers when it is not.
+After changing a page, Sols is nudged to look at desktop and mobile screenshots
+before another patch batch or a final answer.
 
 ### Safety invariants
 
@@ -154,7 +160,7 @@ The answer is cached per endpoint + model in `vision.json`.
   each patch as it passes. A turn that creates a site always applies its own.
 - One turn per **site**; different sites run in parallel. Conversations on the
   same site serialize because they write the same files.
-- 16 rounds per edit (`max_rounds` in settings), 26 while creating, capped at 32.
+- 16 rounds per edit (`max_rounds` in settings), 30 while creating, capped at 32.
 - Patch payload 200 KB, file ceiling 2 MB, 12 patches per call.
 - Message 8,000 characters; 60 turns per site per hour; a generated page is
   capped at 120 KB.

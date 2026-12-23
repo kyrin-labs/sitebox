@@ -33,6 +33,44 @@ pub struct State {
     pub nudged: bool,
     pub deliverable_nudged: bool,
     pub stuck_nudged: bool,
+    /// A page changed since the last complete desktop + mobile screenshot look.
+    pub dirty: bool,
+    pub looked_wide: bool,
+    pub looked_narrow: bool,
+    /// A soft reminder has been shown before the next round.
+    pub critique_hinted: bool,
+    /// The finish attempt was already stopped once for a missing look.
+    pub critique_nudged: bool,
+    /// Browser or vision unavailable: never demand a look that cannot happen.
+    pub critique_unavailable: bool,
+}
+
+impl State {
+    pub fn mark_mutated(&mut self) {
+        self.mutated += 1;
+        self.dirty = true;
+        self.looked_wide = false;
+        self.looked_narrow = false;
+        self.critique_hinted = false;
+        self.critique_nudged = false;
+    }
+
+    /// Record a screenshot that was actually attached to the model (width in
+    /// CSS pixels). Desktop and mobile are two different claims to check.
+    pub fn mark_look(&mut self, width: u32) {
+        if width >= 1024 {
+            self.looked_wide = true;
+        } else if width <= 768 {
+            self.looked_narrow = true;
+        }
+        if self.looked_wide && self.looked_narrow {
+            self.dirty = false;
+        }
+    }
+
+    pub fn critique_pending(&self) -> bool {
+        self.dirty && !self.critique_unavailable && !(self.looked_wide && self.looked_narrow)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -43,6 +81,8 @@ pub enum Nudge {
     Missing(Vec<String>),
     /// Rounds of reading with nothing written.
     Stuck(String),
+    /// The page changed but desktop + mobile screenshots were not looked at.
+    Critique,
 }
 
 impl Nudge {
@@ -63,6 +103,12 @@ impl Nudge {
                  sitebox_propose_patch with create: true for {target} (or edit the named file), \
                  with the full content in `new`. Anything else goes in one sentence at the end."
             ),
+            Nudge::Critique => "You changed the page and have not looked at the rendered result \
+                 since. Before saving another patch or finishing, call sitebox_shot twice in one \
+                 round — desktop (width 1440) and mobile (width 500 or 375) — then look at the \
+                 attached images: cropped or overlapping text, broken images, spacing and contrast. \
+                 Fix what you see, then verify again."
+                .to_string(),
         }
     }
 }
@@ -70,6 +116,13 @@ impl Nudge {
 /// A round is about to start. Six rounds of reading with nothing written means
 /// the model is touring, so the policy says the next action outright.
 pub fn before_round(state: &mut State, req: &Request, round: usize) -> Option<Nudge> {
+    // After an edit, remind the model before it writes another patch: look at
+    // what the last change actually rendered, on desktop and mobile. Once per
+    // edit; the hard finish nudge lives in `after_round`.
+    if state.critique_pending() && !state.critique_hinted && round + 1 < req.max_rounds {
+        state.critique_hinted = true;
+        return Some(Nudge::Critique);
+    }
     if req.wants_change && state.mutated == 0 && round >= 5 && !state.stuck_nudged {
         state.stuck_nudged = true;
         let target = if req.required.is_empty() {
@@ -101,6 +154,10 @@ pub fn after_round(state: &mut State, req: &Request, round: usize) -> Option<Nud
     if !missing.is_empty() && !state.deliverable_nudged {
         state.deliverable_nudged = true;
         return Some(Nudge::Missing(missing));
+    }
+    if state.critique_pending() && !state.critique_nudged {
+        state.critique_nudged = true;
+        return Some(Nudge::Critique);
     }
     None
 }
@@ -201,6 +258,49 @@ mod tests {
         let r = req("สร้าง /x.html", 6);
         let mut s = State::default();
         assert_eq!(after_round(&mut s, &r, 5), None);
+    }
+
+    #[test]
+    fn an_edit_needs_desktop_and_mobile_looks_before_finishing() {
+        let r = req("แก้ /index.html", 20);
+        let mut s = State::default();
+        s.touched.insert("index.html".into());
+        s.mark_mutated();
+        assert_eq!(before_round(&mut s, &r, 0), Some(Nudge::Critique));
+        // hinted once, not on every round
+        assert_eq!(before_round(&mut s, &r, 1), None);
+        // Still dirty: a finish attempt gets the hard nudge once.
+        assert_eq!(after_round(&mut s, &r, 1), Some(Nudge::Critique));
+        assert_eq!(after_round(&mut s, &r, 2), None);
+
+        s.mark_look(1440);
+        assert!(s.critique_pending());
+        s.mark_look(375);
+        assert!(!s.critique_pending());
+        assert_eq!(after_round(&mut s, &r, 3), None);
+    }
+
+    #[test]
+    fn critique_is_skipped_when_vision_or_browser_is_unavailable() {
+        let r = req("แก้ /index.html", 20);
+        let mut s = State::default();
+        s.touched.insert("index.html".into());
+        s.mark_mutated();
+        s.critique_unavailable = true;
+        assert_eq!(before_round(&mut s, &r, 0), None);
+        assert_eq!(after_round(&mut s, &r, 0), None);
+    }
+
+    #[test]
+    fn a_new_edit_requires_a_fresh_look() {
+        let mut s = State::default();
+        s.mark_mutated();
+        s.mark_look(1440);
+        s.mark_look(500);
+        assert!(!s.critique_pending());
+        s.mark_mutated();
+        assert!(s.critique_pending());
+        assert!(!s.looked_wide && !s.looked_narrow);
     }
 
     #[test]

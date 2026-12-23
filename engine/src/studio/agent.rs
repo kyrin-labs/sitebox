@@ -59,6 +59,13 @@ pub trait Host {
         Ok(())
     }
 
+    /// Image content parts (`image_url`) a tool result wants attached to the
+    /// next model request. Default: none. The loop wraps them in one user
+    /// message after the round's tool results, capped at four images.
+    async fn tool_images(&mut self, _call_id: &str, _name: &str, _result: &Value) -> Vec<Value> {
+        Vec::new()
+    }
+
     /// The model answered without calling a tool. Return true to give it
     /// another round (the policy usually queued a nudge in `before_round`).
     fn wants_more(&mut self) -> bool {
@@ -144,6 +151,7 @@ pub async fn run<H: Host>(
             return Ok(out);
         }
 
+        let mut round_image_parts: Vec<Value> = Vec::new();
         for call in &got.tool_calls {
             let name = call
                 .get("function")
@@ -180,6 +188,16 @@ pub async fn run<H: Host>(
                 "content": clip(&result.to_string(), 24_000),
             }));
             host.on_tool(&call_id, &name, &result).await?;
+            let parts = host.tool_images(&call_id, &name, &result).await;
+            round_image_parts.extend(parts);
+        }
+        // A vision model expects images in a user message, not a tool message.
+        // One message after the round's tool results carries up to four images;
+        // this is the same shape replay builds for stored tool messages.
+        if !round_image_parts.is_empty() {
+            let mut content = vec![json!({"type":"text","text": super::vision::TOOL_IMAGE_NOTE})];
+            content.extend(round_image_parts.into_iter().take(super::vision::MAX_IMAGES));
+            messages.push(json!({"role": "user", "content": content}));
         }
     }
 
