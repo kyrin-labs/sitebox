@@ -59,7 +59,8 @@ sitebox verify <id> [--url]     # HTTP catalog; starts the site if needed
 sitebox deploy <id> --to <path|user@host:/path> [--dry-run]
 sitebox up <id> / down <id> / restart <id>
 sitebox logs <id> -n 50
-sitebox doctor                  # registry ↔ folders ↔ manifests ↔ ports
+sitebox health [id]             # per-site state, crash/restart reasons, last error, issues
+sitebox doctor                  # registry ↔ folders ↔ manifests ↔ ports + health issues
 ```
 
 New site: `sitebox new <id> --name "<Name>" --port <port> --description "<one line>"`
@@ -104,12 +105,12 @@ has never failed is not a guard.
 
 Prefer the MCP tools over shell when available (`sitebox-mcp`): `sitebox_list`,
 `sitebox_get`, `sitebox_plan`, `sitebox_build`, `sitebox_check`,
-`sitebox_verify`, `sitebox_up/down/restart`, `sitebox_logs`, `sitebox_doctor`,
-`sitebox_deploy`, `sitebox_new`, `sitebox_ports_check`, `sitebox_self_test`,
-`sitebox_import`, `sitebox_golden`, `sitebox_schema`. Studio inspection tools
-are also available over MCP: `sitebox_outline`, `sitebox_read`, `sitebox_grep`,
-`sitebox_ls`, `sitebox_http`, `sitebox_probe`, `sitebox_shot`,
-`sitebox_site_kind`, `sitebox_design`/`sitebox_design_index`,
+`sitebox_verify`, `sitebox_up/down/restart`, `sitebox_logs`, `sitebox_health`,
+`sitebox_doctor`, `sitebox_deploy`, `sitebox_new`, `sitebox_ports_check`,
+`sitebox_self_test`, `sitebox_import`, `sitebox_golden`, `sitebox_schema`.
+Studio inspection tools are also available over MCP: `sitebox_outline`,
+`sitebox_read`, `sitebox_grep`, `sitebox_ls`, `sitebox_http`, `sitebox_probe`,
+`sitebox_shot`, `sitebox_site_kind`, `sitebox_design`/`sitebox_design_index`,
 `sitebox_skills`/`sitebox_skill`, and the read-only web readers. `serve` and
 `dashboard` remain CLI-only because they block as servers.
 

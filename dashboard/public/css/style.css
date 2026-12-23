@@ -765,3 +765,40 @@ body.sols-embed .st-compose { width: 100%; max-width: 900px; margin-left: auto; 
 .st-empty span { font-size: .78rem; line-height: 1.55; max-width: 36ch; }
 
 body.sols-open .studio-launcher { display: none; }
+
+
+/* ── Observability: health badges, reasons and doctor panel ── */
+.status-dot--error { background: var(--red); }
+.badge--error { background: color-mix(in srgb, var(--red) 14%, transparent); color: var(--red); }
+.badge--ok { background: color-mix(in srgb, var(--accent2) 14%, transparent); color: var(--accent2); }
+.site-card__health {
+  font-size: 0.74rem; line-height: 1.4; color: var(--red);
+  background: color-mix(in srgb, var(--red) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--red) 25%, transparent);
+  border-radius: var(--radius-sm); padding: 0.35rem 0.5rem;
+  overflow-wrap: anywhere;
+}
+.doctor-body {
+  padding: 1rem 1.25rem 1.25rem; max-height: 65vh; overflow: auto;
+  display: flex; flex-direction: column; gap: 0.75rem;
+}
+.doctor-summary { font-size: 0.82rem; color: var(--text-2); }
+.doctor-heading { font-size: 0.85rem; font-weight: 600; margin-top: 0.5rem; }
+.doctor-empty { font-size: 0.82rem; color: var(--text-3); padding: 0.5rem 0; }
+.doctor-list, .doctor-sites { display: flex; flex-direction: column; gap: 0.5rem; }
+.doctor-issue, .doctor-site {
+  border: 1px solid var(--border-l); border-radius: var(--radius-sm);
+  background: var(--bg); padding: 0.6rem 0.7rem;
+  display: flex; flex-direction: column; gap: 0.3rem;
+}
+.doctor-issue__head, .doctor-site__head {
+  display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap;
+  font-size: 0.75rem; color: var(--text-2);
+}
+.doctor-issue__head code {
+  font-family: 'JetBrains Mono', monospace; font-size: 0.72rem;
+  background: var(--surface2); padding: 0.1rem 0.35rem; border-radius: 4px;
+}
+.doctor-issue__time { margin-left: auto; color: var(--text-3); }
+.doctor-issue__msg { font-size: 0.8rem; color: var(--text); overflow-wrap: anywhere; }
+.doctor-issue__hint { font-size: 0.75rem; color: var(--text-2); overflow-wrap: anywhere; }

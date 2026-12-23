@@ -127,6 +127,15 @@ function render() {
       : getIcon(s.icon);
     const openUrl = SiteUrl.displayUrl(s, window.location.hostname);
     const urlHint = SiteUrl.urlHint(s);
+    const health = s._health || null;
+    const issues = (health && health.issues) || [];
+    const badState = health && ['crashed', 'failed', 'port_down'].includes(health.state);
+    const statusClass = s._stale ? 'status-dot--stopped' : badState ? 'status-dot--error' : s._running ? 'status-dot--running' : 'status-dot--stopped';
+    const statusLabel = s._stale ? 'Missing files' : badState ? health.state.replace('_', ' ') : s._running ? 'Running' : 'Stopped';
+    const stateBadge = badState && !s._stale ? `<span class="badge badge--error">${esc(health.state.replace('_', ' '))}</span>` : '';
+    const issueBadge = issues.length ? `<span class="badge badge--error" title="${esc(issues.map((i) => i.message).join('\n'))}">${issues.length} issue${issues.length > 1 ? 's' : ''}</span>` : '';
+    const restartBadge = health && health.restart_count > 0 ? `<span class="badge badge--info" title="last restart: ${esc(health.last_restart_at || '')}">${health.restart_count} restart${health.restart_count > 1 ? 's' : ''}</span>` : '';
+    const healthLine = issues.length ? `<div class="site-card__health" title="${esc(issues.map((i) => i.message).join('\n'))}">${esc(issues[0].message)}${issues.length > 1 ? ` (+${issues.length - 1} more)` : ''}</div>` : '';
     // Destructive controls exist only where the server will accept them.
     const dragHandle = `<div class="site-card__drag" title="Drag to reorder"><svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="5" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="9" cy="19" r="1"/><circle cx="15" cy="5" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="15" cy="19" r="1"/></svg></div>`;
     const manageButtons = `<button class="btn btn--ghost btn--sm" onclick="editSite('${s.id}')" title="Edit"><svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.85 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg></button><button class="btn btn--ghost btn--sm" onclick="deleteSite('${s.id}')" title="Delete site and its files"><svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg></button>`;
@@ -142,13 +151,17 @@ function render() {
       </div>
       <div class="site-card__meta">
         <div class="site-card__status">
-          <span class="status-dot ${s._stale ? 'status-dot--stopped' : s._running ? 'status-dot--running' : 'status-dot--stopped'}"></span>
-          <span>${s._stale ? 'Missing files' : s._running ? 'Running' : 'Stopped'}</span>
+          <span class="status-dot ${statusClass}"></span>
+          <span>${statusLabel}</span>
         </div>
         ${s.category ? `<span>${esc(s.category)}</span>` : ''}
         ${s._stale ? `<span class="badge badge--warn" title="server.js not found — the folder was moved, renamed, or deleted">stale</span>` : ''}
+        ${stateBadge}
+        ${issueBadge}
+        ${restartBadge}
         ${s._localOnly ? `<span class="badge badge--info" title="Bound to 127.0.0.1 — this link only opens on the machine running SiteBox">local</span>` : ''}
       </div>
+      ${healthLine}
       <div class="site-card__url">
         <code title="${esc(urlHint)}">${esc(openUrl)}</code>
         <button class="btn btn--ghost site-card__copy" data-copy="${esc(openUrl)}" title="Copy URL" aria-label="Copy URL for ${esc(s.name)}">
@@ -184,7 +197,7 @@ function render() {
   }).join('');
 }
 
-function esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
+function esc(s) { const d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; }
 
 /* The URL is shown so it can be copied, not only opened. navigator.clipboard needs a
  * secure context; the dashboard is often plain http on a LAN, so keep a fallback that
@@ -249,6 +262,67 @@ async function deleteSite(id) {
   }
   loadSites();
 }
+
+/* ── Doctor modal ── */
+async function showDoctor() {
+  document.getElementById('doctor-modal').style.display = 'flex';
+  await refreshDoctor();
+}
+
+async function refreshDoctor() {
+  const el = document.getElementById('doctor-body');
+  el.innerHTML = '<p class="doctor-empty">Checking...</p>';
+  try {
+    const res = await fetch(`${API}/api/doctor`);
+    const data = await res.json();
+    const issues = data.issues || [];
+    const sites = data.sites || [];
+    const issueList = issues.length
+      ? `<div class="doctor-list">${issues.map((issue) => `
+          <div class="doctor-issue">
+            <div class="doctor-issue__head">
+              <span class="badge badge--error">${esc(issue.severity || 'error')}</span>
+              <code>${esc(issue.code)}</code>
+              ${issue.site ? `<strong>${esc(issue.site)}</strong>` : ''}
+              ${issue.at ? `<span class="doctor-issue__time">${esc(issue.at.slice(0, 19).replace('T', ' '))}</span>` : ''}
+            </div>
+            <div class="doctor-issue__msg">${esc(issue.message)}</div>
+            ${issue.hint ? `<div class="doctor-issue__hint">Fix: ${esc(issue.hint)}</div>` : ''}
+          </div>`).join('')}</div>`
+      : '<p class="doctor-empty">No issues found.</p>';
+    const siteList = sites.length
+      ? `<div class="doctor-sites">${sites.map((site) => {
+          const siteIssues = site.issues || [];
+          const err = site.last_error ? `<div class="doctor-issue__hint">Last error: ${esc(site.last_error.message)} (${esc(site.last_error.source || 'runtime')})</div>` : '';
+          const crash = site.crash ? `<div class="doctor-issue__hint">Crash: ${esc(site.crash.reason)}${site.crash.exit_code != null ? ` (exit code ${esc(site.crash.exit_code)})` : ''}${site.crash.signal != null ? ` (signal ${esc(site.crash.signal)})` : ''}</div>` : '';
+          const check = site.last_check ? `<div class="doctor-issue__hint">Last check: ${site.last_check.ok ? 'passed' : 'failed'} (${esc(site.last_check.kind)})${site.last_check.message ? ` - ${esc(site.last_check.message)}` : ''}</div>` : '';
+          const issueLines = siteIssues.map((i) => `<div class="doctor-issue__hint">${esc(i.code)}: ${esc(i.message)}</div>`).join('');
+          return `
+            <div class="doctor-site">
+              <div class="doctor-site__head">
+                <strong>${esc(site.id)}</strong>
+                <span class="badge ${site.healthy ? 'badge--ok' : 'badge--error'}">${esc(site.state)}</span>
+                <span>port ${esc(site.port)} ${site.port_listening ? 'listening' : 'down'}</span>
+                <span>${esc(site.restart_count || 0)} restart(s)</span>
+              </div>
+              ${err}${crash}${check}${issueLines}
+            </div>`;
+        }).join('')}</div>`
+      : '<p class="doctor-empty">No sites found.</p>';
+    el.innerHTML = `<p class="doctor-summary">${issues.length} issue(s) across ${sites.length} site(s)</p>${issueList}<h3 class="doctor-heading">Per-site health</h3>${siteList}`;
+  } catch (e) {
+    el.innerHTML = `<p class="doctor-empty">Failed to load doctor: ${esc(e.message)}</p>`;
+  }
+}
+
+function closeDoctor() {
+  document.getElementById('doctor-modal').style.display = 'none';
+}
+
+document.getElementById('btn-doctor').addEventListener('click', showDoctor);
+document.getElementById('doctor-close').addEventListener('click', closeDoctor);
+document.getElementById('doctor-refresh').addEventListener('click', refreshDoctor);
+document.getElementById('doctor-modal').addEventListener('click', (e) => { if (e.target === e.currentTarget) closeDoctor(); });
 
 /* ── Logs modal ── */
 let logsSiteId = null;

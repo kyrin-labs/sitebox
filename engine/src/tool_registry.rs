@@ -14,6 +14,7 @@ use std::sync::Arc;
 use crate::checks::{self, CheckReport};
 use crate::deploy;
 use crate::manifest::Manifest;
+use crate::observability::{self, Issue};
 use crate::pipeline;
 use crate::registry::{SiteConfig, REGISTRY_REL};
 use crate::supervisor::{self, Supervisor};
@@ -40,6 +41,7 @@ pub enum CoreOp {
     Logs,
     Deploy,
     Doctor,
+    Health,
     New,
     PortsCheck,
     SelfTest,
@@ -410,6 +412,14 @@ pub fn specs() -> Vec<ToolSpec> {
         .cli("doctor")
         .mcp("sitebox_doctor")
         .studio("sitebox_doctor"),
+        core(
+            "health",
+            "Per-site health snapshot: state, crash/restart reasons, last error, port, issues. Omit id for all sites.",
+            CoreOp::Health,
+            vec![a_str("id", "Site id (omit for all sites)")],
+        )
+        .cli("health")
+        .mcp("sitebox_health"),
         core(
             "new",
             "Scaffold a new static site with a manifest and register it.",
@@ -913,6 +923,12 @@ pub async fn run_check(root: &Path, m: &Manifest, http: bool) -> Result<CheckRep
         rep.failed += h.failed;
         rep.skipped += h.skipped;
     }
+    observability::record_check(
+        root,
+        &m.site.id,
+        if http { "static+http" } else { "static" },
+        &rep,
+    );
     Ok(rep)
 }
 
@@ -932,12 +948,12 @@ pub async fn run_verify(
         .map(|u| u.to_string())
         .unwrap_or_else(|| format!("http://127.0.0.1:{}", m.site.port));
     let rep = checks::run_http(&base, &http_client()).await;
+    observability::record_check(root, &m.site.id, "http", &rep);
     if let Some(s) = &started {
         if s.ok {
             sup.stop(&m.site.id).await.ok();
         }
     }
-    let _ = root;
     Ok(rep)
 }
 
@@ -1047,12 +1063,53 @@ pub fn core_golden(source: &Path, out: &Path, ids: Option<&str>) -> Result<Value
 }
 
 pub async fn doctor(root: &Path, sup: &Supervisor) -> Value {
-    let mut problems = Vec::new();
+    doctor_with(root, sup, false).await
+}
+
+fn push_issue(
+    problems: &mut Vec<String>,
+    issues: &mut Vec<Issue>,
+    per_site: &mut std::collections::HashMap<String, Vec<Issue>>,
+    code: &str,
+    site: Option<&str>,
+    message: String,
+    hint: Option<String>,
+) {
+    problems.push(message.clone());
+    let mut issue = Issue::error(code, message);
+    issue.hint = hint;
+    if let Some(id) = site {
+        issue.site = Some(id.to_string());
+        per_site.entry(id.to_string()).or_default().push(issue);
+    } else {
+        issues.push(issue);
+    }
+}
+
+fn push_unique_issue(issues: &mut Vec<Issue>, issue: Issue) {
+    if !issues
+        .iter()
+        .any(|i| i.code == issue.code && i.site == issue.site && i.message == issue.message)
+    {
+        issues.push(issue);
+    }
+}
+
+/// `authoritative` is true when the caller owns the live process map (the
+/// dashboard); CLI/MCP callers set it false so a site started elsewhere is
+/// inferred from its lifecycle log + bound port instead of looking stopped.
+pub async fn doctor_with(root: &std::path::Path, sup: &Supervisor, authoritative: bool) -> Value {
+    let mut problems: Vec<String> = Vec::new();
+    let mut issues: Vec<Issue> = Vec::new();
+    let mut per_site: std::collections::HashMap<String, Vec<Issue>> =
+        std::collections::HashMap::new();
     let cfg = crate::registry::SiteConfig::read(root);
     let cfg = match cfg {
         Ok(c) => c,
         Err(e) => {
-            return json!({"ok": false, "problems": [format!("registry unreadable: {e:#}")]});
+            return json!({"ok": false, "problems": [format!("registry unreadable: {e:#}")],
+                          "issues": [Issue::error("registry_unreadable", format!("registry unreadable: {e:#}"))],
+                          "running": [], "sites": []});
         }
     };
     let manifests = crate::registry::manifests(root).unwrap_or_default();
@@ -1063,51 +1120,254 @@ pub async fn doctor(root: &Path, sup: &Supervisor) -> Value {
             Ok(m) => {
                 seen.insert(m.site.id.clone());
                 if !m.public_dir(root).is_dir() {
-                    problems.push(format!(
-                        "{}: public dir missing ({})",
-                        m.site.id,
-                        m.public_dir(root).display()
-                    ));
+                    push_issue(
+                        &mut problems,
+                        &mut issues,
+                        &mut per_site,
+                        "public_missing",
+                        Some(&m.site.id),
+                        format!(
+                            "{}: public dir missing ({})",
+                            m.site.id,
+                            m.public_dir(root).display()
+                        ),
+                        Some("create the public folder or fix public_dir".into()),
+                    );
                 }
                 if let Some(reg) = cfg.find(&m.site.id) {
                     if reg.port != m.site.port {
-                        problems.push(format!(
-                            "{}: port {} in manifest vs {} in sites.json",
-                            m.site.id, m.site.port, reg.port
-                        ));
+                        push_issue(
+                            &mut problems,
+                            &mut issues,
+                            &mut per_site,
+                            "port_mismatch",
+                            Some(&m.site.id),
+                            format!(
+                                "{}: port {} in manifest vs {} in sites.json",
+                                m.site.id, m.site.port, reg.port
+                            ),
+                            Some("make the manifest and registry port agree".into()),
+                        );
                     }
                 } else {
-                    problems.push(format!(
-                        "{}: manifest exists but site is not registered",
-                        m.site.id
-                    ));
+                    push_issue(
+                        &mut problems,
+                        &mut issues,
+                        &mut per_site,
+                        "unregistered",
+                        Some(&m.site.id),
+                        format!(
+                            "{}: manifest exists but site is not registered",
+                            m.site.id
+                        ),
+                        Some("register the site with POST /api/sites".into()),
+                    );
                 }
             }
-            Err(e) => problems.push(format!("{}: {e:#}", p.display())),
+            Err(e) => {
+                let site_id = dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let site = if site_id.is_empty() {
+                    None
+                } else {
+                    Some(site_id.as_str())
+                };
+                push_issue(
+                    &mut problems,
+                    &mut issues,
+                    &mut per_site,
+                    "manifest_invalid",
+                    site,
+                    format!("{}: {e:#}", p.display()),
+                    Some("fix or remove sitebox.toml".into()),
+                );
+            }
         }
     }
     for s in &cfg.sites {
         if !seen.contains(&s.id) {
+            // Legacy sites are supported: the registry entry plus server.js is
+            // enough to start them. Not a problem, just worth knowing.
             let legacy = root.join(&s.path).join("server.js").is_file();
             if !legacy {
-                problems.push(format!(
-                    "{}: registered but has no sitebox.toml or server.js",
-                    s.id
-                ));
+                push_issue(
+                    &mut problems,
+                    &mut issues,
+                    &mut per_site,
+                    "manifest_missing",
+                    Some(&s.id),
+                    format!(
+                        "{}: registered but has no sitebox.toml or server.js",
+                        s.id
+                    ),
+                    Some("create a manifest or remove the registry entry".into()),
+                );
             }
         }
         if !root.join(&s.path).is_dir() {
-            problems.push(format!("{}: folder missing ({})", s.id, s.path));
+            push_issue(
+                &mut problems,
+                &mut issues,
+                &mut per_site,
+                "folder_missing",
+                Some(&s.id),
+                format!("{}: folder missing ({})", s.id, s.path),
+                Some("restore the folder or update/delete the entry".into()),
+            );
+        }
+    }
+
+    let mut running_ids: Vec<String> = Vec::new();
+    let mut sites_out: Vec<Value> = Vec::new();
+    // Registered sites first, in registry order.
+    for s in &cfg.sites {
+        let port = Manifest::load(&root.join(&s.path))
+            .map(|m| m.site.port)
+            .unwrap_or(s.port);
+        let live = sup.is_running(&s.id).await;
+        let running = live || (!authoritative && observability::appears_running(root, &s.id, port));
+        let structural = per_site.remove(&s.id).unwrap_or_default();
+        let h = observability::evaluate(root, &s.id, port, running, None, structural);
+        for issue in &h.issues {
+            push_unique_issue(&mut issues, issue.clone());
+            if !problems.contains(&issue.message) && issue.site.is_some() {
+                problems.push(format!(
+                    "{}: {}",
+                    issue.site.as_deref().unwrap_or(""),
+                    issue.message
+                ));
+            }
+        }
+        if running {
+            running_ids.push(s.id.clone());
+        }
+        sites_out.push(serde_json::to_value(&h).unwrap_or_default());
+    }
+    // Manifest-only sites that are not registered yet.
+    let mut unregistered: Vec<(String, u16)> = Vec::new();
+    for p in &manifests {
+        let dir = p.parent().unwrap_or(p);
+        if let Ok(m) = Manifest::load(dir) {
+            if cfg.find(&m.site.id).is_none() {
+                unregistered.push((m.site.id.clone(), m.site.port));
+            }
+        }
+    }
+    for (id, port) in unregistered {
+        let live = sup.is_running(&id).await;
+        let running = live || (!authoritative && observability::appears_running(root, &id, port));
+        let structural = per_site.remove(&id).unwrap_or_default();
+        let h = observability::evaluate(root, &id, port, running, None, structural);
+        for issue in &h.issues {
+            push_unique_issue(&mut issues, issue.clone());
+            if !problems.contains(&issue.message) && issue.site.is_some() {
+                problems.push(format!(
+                    "{}: {}",
+                    issue.site.as_deref().unwrap_or(""),
+                    issue.message
+                ));
+            }
+        }
+        if running {
+            running_ids.push(id.clone());
+        }
+        sites_out.push(serde_json::to_value(&h).unwrap_or_default());
+    }
+    // Config issues for folders that did not match a registered or loaded
+    // manifest (e.g. an unparseable sitebox.toml) still belong in the report.
+    for (_, remaining) in per_site {
+        for issue in remaining {
+            push_unique_issue(&mut issues, issue);
         }
     }
     json!({
-        "ok": problems.is_empty(),
+        "ok": issues.is_empty(),
         "root": root.display().to_string(),
         "registered": cfg.sites.len(),
         "manifests": manifests.len(),
-        "running": sup.running_ids().await,
+        "running": running_ids,
         "problems": problems,
+        "issues": issues,
+        "sites": sites_out,
     })
+}
+
+pub async fn health_report(
+    root: &Path,
+    sup: &Supervisor,
+    only: Option<&str>,
+) -> Result<Value> {
+    let cfg = SiteConfig::read(root).ok();
+    let mut wanted: Vec<(String, u16)> = Vec::new();
+    if let Some(id) = only {
+        let m = supervisor::load_manifest(root, id)?;
+        wanted.push((m.site.id, m.site.port));
+    } else {
+        if let Some(c) = &cfg {
+            for s in &c.sites {
+                wanted.push((s.id.clone(), s.port));
+            }
+        }
+        for p in crate::registry::manifests(root)? {
+            let dir = p.parent().unwrap_or(&p);
+            if let Ok(m) = Manifest::load(dir) {
+                if !wanted.iter().any(|(id, _)| id == &m.site.id) {
+                    wanted.push((m.site.id, m.site.port));
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for (id, port) in wanted {
+        let running = sup.is_running(&id).await
+            || observability::appears_running(root, &id, port);
+        let mut structural = Vec::new();
+        match supervisor::load_manifest(root, &id) {
+            Ok(m) => {
+                let public = m.public_dir(root);
+                if !public.is_dir() {
+                    structural.push(
+                        Issue::error(
+                            "public_missing",
+                            format!("{id}: public dir missing ({})", public.display()),
+                        )
+                        .site(&id)
+                        .hint(Some("create the public folder or fix public_dir".into())),
+                    );
+                }
+            }
+            Err(_) => {
+                if !root.join("sites").join(&id).is_dir() {
+                    structural.push(
+                        Issue::error("folder_missing", format!("{id}: site folder missing"))
+                            .site(&id),
+                    );
+                }
+            }
+        }
+        out.push(observability::evaluate(root, &id, port, running, None, structural));
+    }
+
+    if let Some(id) = only {
+        let h = out
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("site {id} not found"))?;
+        Ok(serde_json::to_value(h)?)
+    } else {
+        let sites: Vec<Value> = out
+            .iter()
+            .map(|h| serde_json::to_value(h).unwrap_or_default())
+            .collect();
+        Ok(json!({
+            "root": root.display().to_string(),
+            "count": sites.len(),
+            "sites": sites,
+        }))
+    }
 }
 
 fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
@@ -1148,18 +1408,34 @@ pub async fn invoke_core(
             for p in crate::registry::manifests(root)? {
                 let site_dir = p.parent().unwrap_or(&p);
                 match Manifest::load(site_dir) {
-                    Ok(m) => out.push(json!({
-                        "id": m.site.id,
-                        "name": m.site.name,
-                        "port": m.site.port,
-                        "serve": m.site.serve,
-                        "path": m.site.path,
-                        "public": m.public_dir(root).display().to_string(),
-                        "public_exists": m.public_dir(root).is_dir(),
-                        "manifest": true,
-                        "running": sup.is_running(&m.site.id).await,
-                        "pipeline_steps": m.pipeline.len(),
-                    })),
+                    Ok(m) => {
+                        let running = sup.is_running(&m.site.id).await
+                            || observability::appears_running(root, &m.site.id, m.site.port);
+                        let health = observability::evaluate(
+                            root,
+                            &m.site.id,
+                            m.site.port,
+                            running,
+                            None,
+                            vec![],
+                        );
+                        out.push(json!({
+                            "id": m.site.id,
+                            "name": m.site.name,
+                            "port": m.site.port,
+                            "serve": m.site.serve,
+                            "path": m.site.path,
+                            "public": m.public_dir(root).display().to_string(),
+                            "public_exists": m.public_dir(root).is_dir(),
+                            "manifest": true,
+                            "running": running,
+                            "pipeline_steps": m.pipeline.len(),
+                            "state": health.state,
+                            "healthy": health.healthy,
+                            "issues": health.issues,
+                            "health": health,
+                        }));
+                    }
                     Err(e) => out.push(json!({
                         "manifest": false,
                         "file": p.display().to_string(),
@@ -1240,7 +1516,15 @@ pub async fn invoke_core(
             };
             Ok(serde_json::to_value(rep)?)
         }
-        CoreOp::Doctor => Ok(doctor(root, sup).await),
+        CoreOp::Doctor => Ok(doctor_with(root, sup, false).await),
+        CoreOp::Health => {
+            let id = args
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
+            health_report(root, sup, id).await
+        }
         CoreOp::New => {
             let id = str_arg(args, "id")?;
             let name = args
@@ -1307,6 +1591,7 @@ mod tests {
             "sitebox_import",
             "sitebox_golden",
             "sitebox_schema",
+            "sitebox_health",
             "sitebox_outline",
             "sitebox_read",
             "sitebox_grep",
@@ -1392,6 +1677,7 @@ mod tests {
             CoreOp::Logs,
             CoreOp::Deploy,
             CoreOp::Doctor,
+            CoreOp::Health,
             CoreOp::New,
             CoreOp::PortsCheck,
             CoreOp::SelfTest,

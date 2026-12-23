@@ -209,19 +209,20 @@ curl -X DELETE "http://localhost:4445/api/sites/my-site?keep=1"   # เอาแ
 
 | Method | Endpoint | คำอธิบาย |
 |--------|----------|----------|
-| `GET` | `/api/sites` | รายการเว็บ (`_running`, `_stale`, `_manifest`, `_serve`, `_logLines`, `_favicon`, `_faviconSource`, `_unregistered`) |
+| `GET` | `/api/sites` | รายการเว็บ (`_running`, `_stale`, `_manifest`, `_serve`, `_logLines`, `_favicon`, `_faviconSource`, `_unregistered`, `_health`) |
 | `POST` | `/api/sites` | เพิ่มหรืออัปเดต (ตรวจ id, ชื่อ, พอร์ตไม่ซ้ำ) |
 | `POST` | `/api/sites/reorder` | บันทึกลำดับการ์ด |
 | `DELETE` | `/api/sites/:id` | หยุด ลบโฟลเดอร์ ลบ entry (`?keep=1` เก็บไฟล์) |
 | `POST` | `/api/sites/:id/start` | เริ่มและตรวจว่าพอร์ตฟังจริง |
 | `POST` | `/api/sites/:id/stop` | หยุด |
 | `POST` | `/api/sites/:id/restart` | หยุดแล้วเริ่ม |
-| `GET` | `/api/sites/:id/health` | ตรวจ HTTP |
+| `GET` | `/api/sites/:id/health` | ตรวจ HTTP พร้อม health รวม (state, สาเหตุ crash/restart, error ล่าสุด, check, issues) |
 | `GET` | `/api/sites/:id/icon` | favicon ที่ตรวจเจอ (404 ถ้าไม่มี) |
 | `GET` | `/api/sites/:id/logs` | log ในหน่วยความจำและที่เก็บไว้ (`?lines=1..500`) |
 | `DELETE` | `/api/sites/:id/logs` | ล้าง log |
 | `GET` | `/api/ports/check` | พอร์ตว่างไหม (`?port=4500`) |
-| `GET` | `/api/doctor` | ตรวจ registry, โฟลเดอร์, manifest และพอร์ตว่าตรงกันไหม |
+| `GET` | `/api/doctor` | ตรวจ registry, โฟลเดอร์, manifest และพอร์ต พร้อม health ต่อเว็บและ `issues` |
+| `GET` | `/api/issues` | รายการ issue จาก doctor/health (`ok`, `count`, `issues`) |
 
 ## Checks
 

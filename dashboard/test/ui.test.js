@@ -50,3 +50,12 @@ test('the site card offers the URL as copyable text, not only an Open button', (
   assert.match(main, /aria-label="Copy URL for /);
   assert.ok(!main.includes('<code>:${s.port}</code>'), 'a bare port is not a URL anyone can paste');
 });
+
+
+test('the doctor panel and per-site health reasons are wired to the API', () => {
+  assert.match(html, /id="btn-doctor"/);
+  assert.match(html, /id="doctor-modal"/);
+  assert.match(main, /fetch\(`\$\{API\}\/api\/doctor`\)/);
+  assert.match(main, /s\._health/);
+  assert.match(main, /class="site-card__health"/);
+});

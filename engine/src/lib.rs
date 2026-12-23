@@ -15,6 +15,7 @@ pub mod dashboard;
 pub mod deploy;
 pub mod manifest;
 pub mod mcp;
+pub mod observability;
 pub mod pipeline;
 pub mod registry;
 pub mod serve;

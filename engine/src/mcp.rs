@@ -108,6 +108,8 @@ async fn call(
 }
 
 /// Kept as a public helper for callers that used the old MCP module directly.
+/// The dashboard owns the live process map, so its doctor view is
+/// authoritative (it does not infer running state from lifecycle files).
 pub async fn doctor(root: &std::path::Path, sup: &Supervisor) -> Value {
-    crate::tool_registry::doctor(root, sup).await
+    crate::tool_registry::doctor_with(root, sup, true).await
 }
