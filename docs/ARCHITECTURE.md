@@ -103,10 +103,19 @@ Same site endpoints and response shapes the UI already used, plus
 manifest is loaded by id from `sites/<id>/sitebox.toml`; the registry stays
 compatible with old `sites.json` deployments.
 
+### `tool_registry.rs` — one canonical surface
+
+The command table lives here: names, argument schemas, descriptions and
+handlers. The CLI is canonical, MCP tools are projected from the same entries
+(plus stateless Studio tools), and Studio definitions come from the same table.
+Long-running commands (`serve`, `dashboard`) stay CLI-only with an explicit
+reason.
+
 ### `mcp.rs` — the agent surface
 
-JSON-RPC over stdio, 15 tools mapping to the same engine functions the CLI
-calls. Structured results, stable error text, no shell parsing.
+JSON-RPC over stdio, tools derived from the registry and dispatched to the same
+engine functions the CLI calls. Structured results, stable error text, no shell
+parsing.
 
 
 ## Studio (Sols)
