@@ -117,7 +117,7 @@ reports `has_key`, never the value, and `settings.json` is written `0600`.
 | `sols_create_site` · `sols_rename_site` | Create a site from the conversation; rename manifest + dashboard card |
 | `sols_bee` | 1–4 read-only workers with their own briefs and a shared board |
 | `sols_search` · `sols_fetch` · `sols_youtube` · `sols_steam` · `sols_asset` | Real data and images |
-| `sols_plan` · `sols_design` · `sols_import` | Plan a build, per-site design memory, bring in an existing page |
+| `sols_plan` · `sols_design` · `sols_import` | Plan a build, structured per-site design gate (`design.json` + `SB040`), bring in an existing page |
 | `sols_skill` · `sols_skills` | Bundled SiteBox doctrine (including `sitebox-playbook`), read on demand |
 
 ### Images

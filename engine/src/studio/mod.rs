@@ -535,7 +535,8 @@ async fn run_turn_inner(
     // flag is per turn, so a request that arrives mid-cleanup cannot inherit it.
     let thread = store::get(st, thread_id)?;
     // Creation always applies; afterwards the conversation's mode decides.
-    let auto_apply = thread.site_id.trim().is_empty() || thread.mode == "all";
+    let creating = thread.site_id.trim().is_empty();
+    let auto_apply = creating || thread.mode == "all";
     {
         let mut r = st.reads.lock().await;
         let prefix = format!("{thread_id}:");
@@ -597,6 +598,7 @@ async fn run_turn_inner(
         settings: &settings,
         thread_id,
         strip_cjk: !lang::has_cjk(user_msg),
+        temperature: settings.temperature(creating),
         limits: agent::Limits {
             rounds,
             calls: 400,

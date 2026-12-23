@@ -43,24 +43,37 @@ you choose a palette, before you write a headline, and before you say "done".
 ## 1b. Variety is part of the brief
 
 Speed without a memory converges on one look. Before choosing a design, call
-`sols_design_index` and pick five axes that no recent site used:
+`sols_design_index`; it returns the **structured catalog** (an id for every
+axis, plus the concrete tokens each option produces) and the recent per-site
+records. Pick one id for each of the five axes that no recent site used
+together:
 
 1. **archetype** — editorial index, dense product feed, institutional archive,
-   docs shell, full-screen app, one-page manifesto...
-2. **palette** — the concrete family (paper + ink + rust, chalk + forest +
-   brass, clay + sand + charcoal), not just "light" or "dark".
-3. **type pairing** — display face + body face, and their sizes.
-4. **layout** — the skeleton: sticky rail + grid, centred 68ch column, split
-   hero + table, full-bleed bands.
-5. **signature** — one element that belongs to this site only: numbered margin
-   rules, a gauge ladder, a monospace stamp header, a diagonal band.
+   docs shell, product studio.
+2. **palette** — a concrete token family (paper + ink + rust, chalk + forest,
+   clay + sand + amber, slate + ocean, olive + cream), not "light" or "dark".
+3. **type_pair** — display face + body face from the catalog.
+4. **layout** — the skeleton and spacing scale: split lead, centred column,
+   sticky rail, banded stack, catalogue grid.
+5. **signature** — one catalog element that belongs to this site: numbered
+   margin rules, gauge ladder, monospace stamp header, diagonal band, rule grid.
 
-Repeating one axis is fine. Repeating all five is a template, not a design.
-Record the choice with `sols_design` before the first patch. If the operator
-names a specific look, the brief wins; record it and say so.
+The values are **ids from the catalog, not free text** — `sols_design` rejects
+anything else. Record the combination with `sols_design` for the chosen site id
+**before** `sols_create_site`; creation refuses a site without a design record.
+Repeating one axis is fine. Repeating all five is a template: `sols_design` and
+`sols_create_site` reject a duplicate combination unless the operator's brief
+explicitly asks for a repeat, in which case pass `repeat_reason`. If the
+operator names a specific look, the brief wins; record it and say so.
+
+The recorded design is a **gate**, not just memory. `sols_create_site` builds a
+richer starter from the chosen archetype, carrying the palette/typography/
+spacing tokens and `data-archetype` / `data-layout` / `data-signature` markers.
+Check `SB040` compares the output with `design.json` and rejects pages that drop
+or replace those tokens or markers. Keep them through every edit.
 
 Consistency *inside* a site is different: every page of one site must share its
-shell, tokens and components.
+shell, tokens and components. Variety is *across* sites.
 
 ## 2. What "finished" means
 

@@ -36,6 +36,8 @@ pub struct Config<'a> {
     pub settings: &'a Settings,
     pub thread_id: &'a str,
     pub strip_cjk: bool,
+    /// Sampling temperature for this turn: creation turns run warmer than edits.
+    pub temperature: f32,
     pub limits: Limits,
 }
 
@@ -100,6 +102,7 @@ pub async fn run<H: Host>(
             tools.clone(),
             cfg.thread_id,
             cfg.strip_cjk,
+            cfg.temperature,
         )
         .await;
         // A long tool argument (a whole page, a catalog) can lose the stream
@@ -126,6 +129,7 @@ pub async fn run<H: Host>(
                     tools.clone(),
                     cfg.thread_id,
                     cfg.strip_cjk,
+                    cfg.temperature,
                 )
                 .await;
             }
