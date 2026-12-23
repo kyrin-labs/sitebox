@@ -40,6 +40,7 @@ pub async fn stream_chat(
     tools: Value,
     thread_id: &str,
     strip_cjk: bool,
+    temperature: f32,
 ) -> Result<Outcome> {
     let body = json!({
         "model": settings.model,
@@ -47,7 +48,7 @@ pub async fn stream_chat(
         "tools": tools,
         "tool_choice": "auto",
         "stream": true,
-        "temperature": 0.2,
+        "temperature": temperature,
     });
 
     let mut req = st

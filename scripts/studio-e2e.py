@@ -239,11 +239,16 @@ class MockLLM(BaseHTTPRequestHandler):
             if n == 0:
                 self._stream("Reading the creation skill.", {"name": "sols_skill", "arguments": json.dumps({"name": "sitebox-design"})})
             elif n == 1:
+                args = {"site": "fresh", "archetype": "editorial-index",
+                        "palette": "paper-rust", "type_pair": "editorial-serif",
+                        "layout": "split-lead", "signature": "numbered-margin"}
+                self._stream("Recording the design choice.", {"name": "sols_design", "arguments": json.dumps(args)})
+            elif n == 2:
                 args = {"id": "fresh", "name": "Fresh Site", "description": "A test site"}
                 self._stream("Creating it.", {"name": "sols_create_site", "arguments": json.dumps(args)})
-            elif n == 2:
-                args = {"path": "public/index.html", "old": "<p>A test site</p>",
-                        "new": "<p>A test site, built.</p>", "count": 1,
+            elif n == 3:
+                args = {"path": "public/index.html", "old": "<p class=\"lede\">A test site</p>",
+                        "new": "<p class=\"lede\">A test site, built.</p>", "count": 1,
                         "reason": "build the starter page"}
                 self._stream("Building the page.", {"name": "sitebox_propose_patch", "arguments": json.dumps(args)})
             else:

@@ -47,10 +47,17 @@ If the brief is silent on something, propose a concrete choice and say why. Do n
 ### 3. Design pass (required)
 
 Load `sitebox-design` and produce a short design plan there:
-1. Token system: color (4–6 named hex), type (max 2 families), spacing scale.
-2. Layout concept in one sentence, left-aligned unless the brief says otherwise.
-3. Mark: the logo/brand-mark idea in one sentence, plus how it becomes `favicon.svg` (see `sitebox-design` → `references/brand-mark.md`). If the mark is the hard part, follow that file's workflow: explore 3–5 concepts side by side, render them at 16/32/64/256 px on light and dark, and look before choosing.
-4. Review the plan against the brief; revise anything that reads like the default you'd produce for any similar page. Say what you changed and why.
+1. Pick one catalog id per axis from `sols_design_index` — **archetype, palette,
+   type_pair, layout, signature** — and record it with `sols_design` for the
+   site id before creating the site. The same five-axis combination as another
+   site is rejected unless the brief explicitly asks for a repeat
+   (`repeat_reason`). In Studio the recorded choice builds the starter scaffold
+   and is enforced by `SB040`; keep its `:root` tokens and data markers through
+   every edit.
+2. Token system: color (4–6 named hex), type (max 2 families), spacing scale.
+3. Layout concept in one sentence, left-aligned unless the brief says otherwise.
+4. Mark: the logo/brand-mark idea in one sentence, plus how it becomes `favicon.svg` (see `sitebox-design` → `references/brand-mark.md`). If the mark is the hard part, follow that file's workflow: explore 3–5 concepts side by side, render them at 16/32/64/256 px on light and dark, and look before choosing.
+5. Review the plan against the brief; revise anything that reads like the default you'd produce for any similar page. Say what you changed and why.
 
 Only then write code. The plan is the contract; deviations during build should be deliberate. If you explore alternatives in a scratch page, delete that page before shipping — concept previews are never part of the site.
 
@@ -216,7 +223,10 @@ Run in this order, fix, then re-verify. Steps 1–2 are **executable** — run t
 7. Final `start` → `health.online: true` → logs clean (no stack traces) → a real 200 on `/` and on one
    linked asset.
 8. Static self-check: CSS braces balanced (command in step 7), no CDN `<link>`, no `src="https://…"`
-   images, every `<img>` has real `width`/`height` and an asset version.
+   images, every `<img>` has real `width`/`height` and an asset version, and
+   (when the site has a `design.json` record) `SB040` stays green — recorded
+   palette/typography/spacing tokens and `data-archetype` / `data-layout` /
+   `data-signature` markers are intact.
 
 A site is done when all eight pass, not when it renders once. These eight are the `sitebox` router's
 Definition of done, phrased as steps — if one list changes, change the other in the same edit.

@@ -335,6 +335,7 @@ async fn one(
         settings: &settings,
         thread_id: "__bee",
         strip_cjk: true,
+        temperature: settings.temperature(false),
         limits: agent::Limits {
             rounds: max_rounds,
             calls: max_calls,

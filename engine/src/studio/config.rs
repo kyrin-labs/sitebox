@@ -17,6 +17,11 @@ pub const ENV_BASE_URL: &str = "AI_BASE_URL";
 pub const ENV_MODEL: &str = "AI_MODEL";
 pub const ENV_API_KEY: &str = "AI_API_KEY";
 
+/// Creation turns explore a look, so they run warmer than edits.
+pub const DEFAULT_CREATION_TEMPERATURE: f32 = 0.9;
+/// Edits must stay anchored to the existing page and its design tokens.
+pub const DEFAULT_EDIT_TEMPERATURE: f32 = 0.2;
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Settings {
     #[serde(default)]
@@ -31,6 +36,12 @@ pub struct Settings {
     /// Extra request headers for gateways that need them (e.g. HTTP-Referer).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra_headers: BTreeMap<String, String>,
+    /// Sampling temperature for turns that create a new site (default 0.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation_temperature: Option<f32>,
+    /// Sampling temperature for edits to an existing site (default 0.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_temperature: Option<f32>,
 }
 
 impl Settings {
@@ -109,6 +120,16 @@ impl Settings {
         })
     }
 
+    /// Temperature for a turn: warmer when creating a new site, low when editing.
+    pub fn temperature(&self, creating: bool) -> f32 {
+        let raw = if creating {
+            self.creation_temperature.unwrap_or(DEFAULT_CREATION_TEMPERATURE)
+        } else {
+            self.edit_temperature.unwrap_or(DEFAULT_EDIT_TEMPERATURE)
+        };
+        raw.clamp(0.0, 1.5)
+    }
+
     pub fn public_json(&self, root: &Path) -> Value {
         json!({
             "base_url": self.base_url,
@@ -117,6 +138,10 @@ impl Settings {
             "configured": self.configured(),
             "endpoint": if self.base_url.trim().is_empty() { String::new() } else { self.endpoint() },
             "max_rounds": self.max_rounds.unwrap_or(16),
+            "temperature": {
+                "creation": self.temperature(true),
+                "edit": self.temperature(false),
+            },
             "extra_headers": self.extra_headers,
             "from_env": Self::from_env(root),
         })
@@ -148,6 +173,12 @@ impl Settings {
                 .iter()
                 .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
                 .collect();
+        }
+        if let Some(v) = body.get("creation_temperature").and_then(|v| v.as_f64()) {
+            self.creation_temperature = Some((v as f32).clamp(0.0, 1.5));
+        }
+        if let Some(v) = body.get("edit_temperature").and_then(|v| v.as_f64()) {
+            self.edit_temperature = Some((v as f32).clamp(0.0, 1.5));
         }
     }
 }
@@ -210,5 +241,16 @@ mod tests {
         assert!(!written.contains("sk-from-env-123"), "{written}");
         assert!(written.contains("test-model"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn creation_temperature_is_higher_than_edit_and_clamped() {
+        let mut s = Settings::load(&std::env::temp_dir().join("sitebox-no-config"));
+        assert_eq!(s.temperature(true), DEFAULT_CREATION_TEMPERATURE);
+        assert_eq!(s.temperature(false), DEFAULT_EDIT_TEMPERATURE);
+        assert!(s.temperature(true) > s.temperature(false));
+        s.merge(&serde_json::json!({"creation_temperature": 5.0, "edit_temperature": -1.0}));
+        assert_eq!(s.temperature(true), 1.5);
+        assert_eq!(s.temperature(false), 0.0);
     }
 }

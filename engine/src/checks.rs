@@ -387,6 +387,44 @@ pub fn run_static(root: &Path, m: &Manifest) -> Result<CheckReport> {
         }
     }
 
+    // SB040 — the rendered output respects the site's recorded design.json.
+    match crate::studio::design::choice_for_site(root, &m.site.id) {
+        Ok(None) => r.push(Finding::skip(
+            "SB040",
+            "design matches design.json",
+            "no design recorded for this site",
+        )),
+        Ok(Some(choice)) => {
+            let public_dir = m.public_dir(root);
+            let violations = crate::studio::design::validate_output(&choice, &public_dir);
+            if violations.is_empty() {
+                r.push(Finding::pass(
+                    "SB040",
+                    "design matches design.json",
+                ));
+            } else {
+                r.push(Finding::fail(
+                    "SB040",
+                    "design matches design.json",
+                    Some("public/index.html".into()),
+                    format!(
+                        "{} violation(s): {}",
+                        violations.len(),
+                        violations.join("; ")
+                    ),
+                    "keep the recorded design.json tokens (--bg/--ink/--accent/--font-*/--space-*) and data-archetype/data-layout/data-signature markers, or record a new design with sols_design",
+                ));
+            }
+        }
+        Err(e) => r.push(Finding::fail(
+            "SB040",
+            "design matches design.json",
+            None,
+            format!("{e:#}"),
+            "fix the site's design.json entry with sols_design using catalog ids, or remove the invalid entry",
+        )),
+    }
+
     Ok(r)
 }
 
@@ -965,5 +1003,64 @@ mod tests {
     fn negative_controls_all_fire() {
         let r = self_test();
         assert!(r.iter().all(|f| f.status == Status::Pass), "{r:?}");
+    }
+
+    #[test]
+    fn design_gate_rejects_drifted_output_and_accepts_scaffold() {
+        let root = std::env::temp_dir().join(format!(
+            "sitebox-sb040-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let choice = crate::studio::design::DesignChoice {
+            archetype: "editorial-index".into(),
+            palette: "paper-rust".into(),
+            type_pair: "editorial-serif".into(),
+            layout: "split-lead".into(),
+            signature: "numbered-margin".into(),
+        };
+        crate::studio::design::record_at(
+            &root,
+            &serde_json::json!({
+                "site": "fresh",
+                "archetype": "editorial-index",
+                "palette": "paper-rust",
+                "type_pair": "editorial-serif",
+                "layout": "split-lead",
+                "signature": "numbered-margin"
+            }),
+        )
+        .unwrap();
+        let dir = crate::pipeline::scaffold_with_design(
+            &root,
+            "fresh",
+            "Fresh Site",
+            4691,
+            "A test site",
+            &choice,
+        )
+        .unwrap();
+        let manifest = Manifest::load(&dir).unwrap();
+        let report = run_static(&root, &manifest).unwrap();
+        assert!(report.ok(), "{:?}", report.findings);
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.check == "SB040" && f.status == Status::Pass));
+
+        let index = dir.join("public/index.html");
+        let text = std::fs::read_to_string(&index).unwrap();
+        std::fs::write(&index, text.replace("#9a3412", "#7c3aed")).unwrap();
+        let report = run_static(&root, &manifest).unwrap();
+        assert!(!report.ok());
+        let sb040 = report
+            .findings
+            .iter()
+            .find(|f| f.check == "SB040")
+            .unwrap();
+        assert_eq!(sb040.status, Status::Fail);
+        assert!(sb040.evidence.as_deref().unwrap_or("").contains("--accent"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

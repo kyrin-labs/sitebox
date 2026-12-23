@@ -23,6 +23,7 @@ const MAX_READ_LINES: usize = 400;
 const MAX_PROBE_WIDTHS: usize = 4;
 
 pub fn definitions() -> Value {
+    let design_ids = super::design::axis_ids_json();
     json!([
         {
             "type": "function",
@@ -45,7 +46,7 @@ pub fn definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "sols_create_site",
-                "description": "Create a new SiteBox site (folder, manifest, starter page, registry entry, a free port), start it, and bind this conversation to it. Only available before a site is bound. After it returns, improve the starter with patches.",
+                "description": "Create a new SiteBox site (folder, manifest, archetype starter scaffold, registry entry, a free port), start it, and bind this conversation to it. Requires a recorded design for this site id from sols_design; refuses a five-axis combination already used by another site unless the design record has repeat_reason. Only available before a site is bound.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -365,7 +366,7 @@ pub fn definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "sitebox_new_page",
-                "description": "Create a new HTML page by copying the shell (head, header/nav, footer, stylesheet links) of an existing page in the same site, then filling it with the sections you supply. Use this instead of writing a whole page in one patch: the call carries only the content, and the page already matches the site. Afterwards patch the details (classes, imagery).",
+                "description": "Create a new HTML page by copying the shell (head, design tokens, body markers, header/nav, footer) of an existing page in the same site, then filling it with the sections you supply. Use this instead of writing a whole page in one patch: the call carries only the content, and the page already matches the site's recorded design. Afterwards patch the details (classes, imagery).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -423,7 +424,7 @@ pub fn definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "sols_design_index",
-                "description": "List the design combinations recent sites used (archetype, palette, type pairing, layout, signature). Call this before choosing a look, so a new site does not repeat the last one.",
+                "description": "Show the structured design catalog (one id per axis: archetype, palette, type_pair, layout, signature, with concrete tokens) and the combinations recent sites used. Call this before choosing a look. Pick one id per axis that no other site used together.",
                 "parameters": {"type": "object", "properties": {}}
             }
         },
@@ -431,16 +432,17 @@ pub fn definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "sols_design",
-                "description": "Record the five design axes you chose for this site. Do it before building. If another site already uses the same combination, vary at least one axis unless the brief asks for a repeat.",
+                "description": "Record the five structured design axes for a site in design.json. Required before sols_create_site. Values must be catalog ids (not free text); the same five-axis combination as another site is rejected unless repeat_reason is given because the operator's brief explicitly asks for a repeat. The recorded design is a gate: the site must keep its tokens and markers (SB040).",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "site": {"type": "string", "description": "site id this design belongs to"},
-                        "archetype": {"type": "string", "description": "e.g. editorial index, dense product feed, institutional archive, docs shell, full-screen app"},
-                        "palette": {"type": "string", "description": "the concrete family, e.g. paper + ink + rust, chalk + forest + brass"},
-                        "type_pair": {"type": "string", "description": "display + body pairing, e.g. serif Thai display + sans body at 17px"},
-                        "layout": {"type": "string", "description": "skeleton, e.g. sticky rail + 3-col grid, centred 68ch column, split hero + table"},
-                        "signature": {"type": "string", "description": "one element unique to this site, e.g. numbered margin rules, gauge ladder, monospace stamp header"}
+                        "site": {"type": "string", "description": "site id this design belongs to (use the id you will pass to sols_create_site)"},
+                        "archetype": {"type": "string", "enum": design_ids["archetype"].clone(), "description": "archetype id from sols_design_index"},
+                        "palette": {"type": "string", "enum": design_ids["palette"].clone(), "description": "palette id from sols_design_index"},
+                        "type_pair": {"type": "string", "enum": design_ids["type_pair"].clone(), "description": "type_pair id from sols_design_index"},
+                        "layout": {"type": "string", "enum": design_ids["layout"].clone(), "description": "layout id from sols_design_index"},
+                        "signature": {"type": "string", "enum": design_ids["signature"].clone(), "description": "signature id from sols_design_index"},
+                        "repeat_reason": {"type": "string", "description": "only when the operator's brief explicitly asks to repeat another site's look; explain the brief request"}
                     },
                     "required": ["site", "archetype", "palette", "type_pair", "layout", "signature"]
                 }
@@ -584,7 +586,8 @@ async fn create_site(st: &StudioState, thread_id: &str, args: &Value) -> Result<
         None => free_port(&st.root).ok_or_else(|| anyhow::anyhow!("no free port in 4500-4899"))?,
     };
 
-    let dir = crate::pipeline::scaffold(&st.root, &id, &name, port, &description)?;
+    let design = super::design::gate_for_creation(&st.root, &id)?;
+    let dir = crate::pipeline::scaffold_with_design(&st.root, &id, &name, port, &description, &design)?;
     let manifest = crate::manifest::Manifest::load(&dir)?;
     let report = checks::run_static(&st.root, &manifest)?;
     if !report.ok() {
@@ -619,9 +622,10 @@ async fn create_site(st: &StudioState, thread_id: &str, args: &Value) -> Result<
         "running": start.as_ref().map(|r| r.ok).unwrap_or(false),
         "verified": start.as_ref().map(|r| r.verified).unwrap_or(false),
         "start_error": start.err().map(|e| format!("{e:#}")),
+        "design": design.to_json(),
         "files": ["sitebox.toml", "public/index.html", "public/favicon.svg"],
         "checks": { "ok": report.ok(), "findings": report.findings },
-        "next": "The conversation is now bound to this site. Read sitebox-design, then improve the starter page with patches.",
+        "next": "The conversation is now bound to this site. The starter is built from the chosen archetype and carries the design tokens/markers. Read sitebox-design, then improve it with patches while keeping those tokens and markers.",
     }))
 }
 
@@ -2820,11 +2824,11 @@ Work the way SiteBox's own agent does: read the skill that owns the task, plan i
 ## How you work
 1. Say what the site is in one sentence.
 2. Read `sitebox-playbook` first — it is the operator's taste and the defects that keep coming back. Then `sitebox-design` before you choose anything visual, and `sitebox-create` when the site is more than one page. Three skills at most; never read the same one twice.
-3. Before you choose a look, call `sols_design_index`. Pick five axes (archetype, palette, type pairing, layout, signature element) that no recent site used, and record them with `sols_design`. Two sites that look alike is a defect unless the brief asks for it.
+3. Before you choose a look, call `sols_design_index`. Pick one catalog id for each of the five axes (archetype, palette, type_pair, layout, signature) that no recent site used together; the index returns the concrete tokens each choice creates. Choose the site `id` now too, record the choice with `sols_design` for that id. Free text is rejected, and a combination already used by another site is rejected unless the operator's brief explicitly asks for a repeat (then pass `repeat_reason`).
 4. Call `sols_plan` with 3-5 steps before the first action when the job has several parts, then update it as steps move between pending, doing and done. Every clause in the request is a deliverable: finish them all, and do not end with a question the site can answer.
-4. Ask only what you cannot infer: what the site is for, who reads it, and what content is real. Do not interview the operator when the request is already clear: make the reasonable choice, say it in one line, and build. Choose `id` and `name` yourself and say what you chose. When the operator does not name it: short, international, brandable — Latin letters, one or two words that sound like a product (Drift, Halcyon, Relay, Northwind). Never a Thai common noun as the display name, even when the copy is Thai; `id` is lowercase latin with hyphens.
-5. `sols_create_site` writes the folder, manifest, starter page and registry entry, picks a free port, starts the site and binds this conversation to it. It already starts the site: do not call `sitebox_site_start` afterwards. A static site serves files from disk, so a patch needs no restart either.
-6. The starter is a blank canvas, not a finished site: read it, then improve it with `sitebox_propose_patch`. For each additional page use `sitebox_new_page` (title + sections) — it copies the starter's shell and writes the page, so you only send content. Photography: `sols_asset` downloads a photo into `public/assets` while you are creating (prefer `https://picsum.photos/seed/<word>/800/800` for placeholder shots). Never hotlink an image; always set width/height on `<img>`. While you are creating the site, your patches are applied immediately (snapshot, build and checks still run); after this turn they will wait for the operator's Apply.
+5. Ask only what you cannot infer: what the site is for, who reads it, and what content is real. Do not interview the operator when the request is already clear: make the reasonable choice, say it in one line, and build. Choose `id` and `name` yourself and say what you chose. When the operator does not name it: short, international, brandable — Latin letters, one or two words that sound like a product (Drift, Halcyon, Relay, Northwind). Never a Thai common noun as the display name, even when the copy is Thai; `id` is lowercase latin with hyphens.
+6. `sols_create_site` requires the recorded design, then writes the folder, manifest, archetype starter scaffold (with the chosen palette/typography/spacing tokens and `data-archetype`/`data-layout`/`data-signature` markers), registry entry, picks a free port, starts the site and binds this conversation to it. It already starts the site: do not call `sitebox_site_start` afterwards. A static site serves files from disk, so a patch needs no restart either.
+7. The starter is a shaped scaffold, not a finished site: read it, then build it out with `sitebox_propose_patch` while keeping its canonical `:root` tokens and data markers — `SB040` rejects output that drifts from design.json. For each additional page use `sitebox_new_page` (title + sections) — it copies the starter's shell and writes the page, so you only send content. Photography: `sols_asset` downloads a photo into `public/assets` while you are creating (prefer `https://picsum.photos/seed/<word>/800/800` for placeholder shots). Never hotlink an image; always set width/height on `<img>`. While you are creating the site, your patches are applied immediately (snapshot, build and checks still run); after this turn they will wait for the operator's Apply.
 
 ## Skills (bundled, read on demand)
 {skill_index}
@@ -2964,7 +2968,7 @@ You cannot write files. You have `sitebox_propose_patch`, which stages an exact-
 5. Generated site? Edit the source (`tools/`, `synd/`, data), not `public/`. The build overwrites `public/`.
 
 ## Checks
-Static: SB001 index exists, SB002 no third-party asset, SB003 every <img> has width/height, SB004 splice markers, SB005 referenced assets exist, SB010 image dims match, SB020/021 no placeholders or NaN, SB030 JSON parses. HTTP: SB101-SB107.
+Static: SB001 index exists, SB002 no third-party asset, SB003 every <img> has width/height, SB004 splice markers, SB005 referenced assets exist, SB010 image dims match, SB020/021 no placeholders or NaN, SB030 JSON parses, SB040 output matches design.json. HTTP: SB101-SB107.
 A red check means the patch is wrong. Fix it before proposing again; do not argue with the check.
 
 ## Screenshot critique loop
@@ -2981,7 +2985,7 @@ You may start, stop and restart the site this conversation is attached to: `site
 - The tool result carries `running` and `verified`. Report those, not your intention.
 
 ## Design
-Reuse the site's existing CSS custom properties. Do not introduce a new colour, font, or spacing scale unless the user asks. Purple/violet/indigo gradients are the default AI look and are not a design choice — avoid them unless the site already uses them.
+This site's recorded design.json is a gate (`SB040`), not advice. Preserve its canonical `:root` tokens (`--bg`, `--surface`, `--ink`, `--muted`, `--border`, `--accent`, `--font-display`, `--font-body`, `--space-1`…`--space-4`) and its `<body data-archetype data-layout data-signature>` markers; reuse those custom properties rather than introducing a new colour, font, or spacing scale. If the operator asks for a redesign, pick new catalog axes with `sols_design_index` and record them with `sols_design`, then update the scaffold tokens together. Purple/violet/indigo gradients are the default AI look and are not a design choice — avoid them unless the recorded palette already uses them.
 
 ## Looking things up
 - `sols_search` is a real web search through SearXNG. Use it for facts you cannot read from the site: a company, product, place, person, price, domain, or a current event.
