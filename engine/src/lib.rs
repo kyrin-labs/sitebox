@@ -20,6 +20,7 @@ pub mod registry;
 pub mod serve;
 pub mod studio;
 pub mod supervisor;
+pub mod tool_registry;
 pub mod util;
 
 pub use manifest::{CheckCfg, Manifest, PipelineStep, SiteMeta};

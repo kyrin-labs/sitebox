@@ -6,7 +6,7 @@
 //!   2  checks ran and failed (the work is not done)
 //!   64 bad usage
 
-use anyhow::{bail, Context, Result};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -15,10 +15,9 @@ use std::sync::Arc;
 use sitebox_rs::checks;
 use sitebox_rs::dashboard::{self, DashState};
 use sitebox_rs::manifest::Manifest;
-use sitebox_rs::registry::SiteConfig;
 use sitebox_rs::serve::{self, ServeState};
 use sitebox_rs::supervisor::{self, Supervisor};
-use sitebox_rs::{deploy, pipeline, util};
+use sitebox_rs::tool_registry::{self, CoreOp};
 
 #[derive(Parser, Debug)]
 #[command(name = "sitebox", version, about = "Agent-native engine for SiteBox")]
@@ -179,35 +178,56 @@ fn main() {
 
 async fn run(cli: Cli, root: PathBuf) -> Result<i32> {
     let json_out = cli.json;
+    let sup = Arc::new(Supervisor::new(root.clone()));
+    let call = |op: CoreOp, args: Value| {
+        let root = root.clone();
+        let sup = sup.clone();
+        async move { tool_registry::invoke_core(&root, &sup, op, &args).await }
+    };
     match cli.cmd {
-        Cmd::Import { source, work } => cmd_import(&source, &work, json_out),
-        Cmd::Golden { source, out, ids } => cmd_golden(&source, &out, ids.as_deref(), json_out),
+        Cmd::Import { source, work } => {
+            let v = call(
+                CoreOp::Import,
+                json!({
+                    "source": source.to_string_lossy(),
+                    "work": work.to_string_lossy(),
+                }),
+            )
+            .await?;
+            print_value(&v, json_out);
+            Ok(0)
+        }
+        Cmd::Golden { source, out, ids } => {
+            let v = call(
+                CoreOp::Golden,
+                json!({
+                    "source": source.to_string_lossy(),
+                    "out": out.to_string_lossy(),
+                    "ids": ids,
+                }),
+            )
+            .await?;
+            print_value(&v, json_out);
+            Ok(0)
+        }
         Cmd::Schema => {
-            let s = Manifest::json_schema();
+            let s = call(CoreOp::Schema, json!({})).await?;
             println!("{}", serde_json::to_string_pretty(&s)?);
             Ok(0)
         }
-        Cmd::List => cmd_list(&root, json_out),
+        Cmd::List => {
+            let v = call(CoreOp::List, json!({})).await?;
+            print_sites(&v, json_out)?;
+            Ok(0)
+        }
         Cmd::Get { id } => {
-            let m = load(&root, &id)?;
-            print_value(&serde_json::to_value(m)?, json_out);
+            let v = call(CoreOp::Get, json!({"id": id})).await?;
+            print_value(&v, json_out);
             Ok(0)
         }
         Cmd::Check { id, http } => {
             let m = load(&root, &id)?;
-            let mut rep = checks::run_static(&root, &m)?;
-            if http {
-                let base = format!("http://127.0.0.1:{}", m.site.port);
-                let client = reqwest::Client::builder()
-                    .no_gzip()
-                    .timeout(std::time::Duration::from_secs(4))
-                    .build()?;
-                let h = checks::run_http(&base, &client).await;
-                rep.findings.extend(h.findings);
-                rep.passed += h.passed;
-                rep.failed += h.failed;
-                rep.skipped += h.skipped;
-            }
+            let rep = tool_registry::run_check(&root, &m, http).await?;
             print_report(&rep, json_out)?;
             Ok(if rep.ok() { 0 } else { 2 })
         }
@@ -215,19 +235,38 @@ async fn run(cli: Cli, root: PathBuf) -> Result<i32> {
             id,
             auto_start,
             url,
-        } => cmd_verify(&root, &id, auto_start, url.as_deref(), json_out).await,
-        Cmd::Plan { id } => {
+        } => {
             let m = load(&root, &id)?;
-            print_value(&serde_json::to_value(pipeline::plan(&m, &root)?)?, json_out);
+            let rep = tool_registry::run_verify(
+                &root,
+                sup.as_ref(),
+                &m,
+                auto_start,
+                url.as_deref(),
+            )
+            .await?;
+            print_report(&rep, json_out)?;
+            Ok(if rep.ok() { 0 } else { 2 })
+        }
+        Cmd::Plan { id } => {
+            let v = call(CoreOp::Plan, json!({"id": id})).await?;
+            print_value(&v, json_out);
             Ok(0)
         }
         Cmd::Build { id, step, force } => {
-            let m = load(&root, &id)?;
-            let res = pipeline::apply(&m, &root, force, step.as_deref())?;
-            let failed = res
-                .iter()
-                .any(|r| r.status == "fail" || r.status == "blocked");
-            print_value(&serde_json::to_value(&res)?, json_out);
+            let v = call(
+                CoreOp::Build,
+                json!({"id": id, "step": step, "force": force}),
+            )
+            .await?;
+            let failed = v
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .any(|r| r["status"] == "fail" || r["status"] == "blocked")
+                })
+                .unwrap_or(false);
+            print_value(&v, json_out);
             Ok(if failed { 1 } else { 0 })
         }
         Cmd::Serve { id, port } => {
@@ -246,39 +285,42 @@ async fn run(cli: Cli, root: PathBuf) -> Result<i32> {
             Ok(0)
         }
         Cmd::Up { id } => {
-            let m = load(&root, &id)?;
-            let r = Supervisor::new(root.clone()).start(&m).await?;
-            print_value(&serde_json::to_value(&r)?, json_out);
-            Ok(if r.ok { 0 } else { 1 })
+            let r = call(CoreOp::Up, json!({"id": id})).await?;
+            print_value(&r, json_out);
+            Ok(if r["ok"].as_bool().unwrap_or(false) {
+                0
+            } else {
+                1
+            })
         }
         Cmd::Down { id } => {
-            Supervisor::new(root.clone()).stop(&id).await?;
+            let _ = call(CoreOp::Down, json!({"id": id})).await?;
             println!(
                 "{id}: stopped (note: a cold CLI start cannot stop a process owned by siteboxd)"
             );
             Ok(0)
         }
         Cmd::Restart { id } => {
-            let m = load(&root, &id)?;
-            let r = Supervisor::new(root.clone()).restart(&m).await?;
-            print_value(&serde_json::to_value(&r)?, json_out);
-            Ok(if r.ok { 0 } else { 1 })
+            let r = call(CoreOp::Restart, json!({"id": id})).await?;
+            print_value(&r, json_out);
+            Ok(if r["ok"].as_bool().unwrap_or(false) {
+                0
+            } else {
+                1
+            })
         }
         Cmd::Logs { id, lines } => cmd_logs(&root, &id, lines, json_out),
         Cmd::Deploy { id, to, dry_run } => {
-            let m = load(&root, &id)?;
-            let src = m.public_dir(&root);
-            let rep = if to.contains(':') {
-                deploy::deploy_ssh(&src, &to, dry_run)?
-            } else {
-                deploy::deploy_local(&src, Path::new(&to), dry_run)?
-            };
-            print_value(&serde_json::to_value(rep)?, json_out);
+            let v = call(
+                CoreOp::Deploy,
+                json!({"id": id, "to": to, "dry_run": dry_run}),
+            )
+            .await?;
+            print_value(&v, json_out);
             Ok(0)
         }
         Cmd::Doctor => {
-            let sup = Supervisor::new(root.clone());
-            let v = sitebox_rs::mcp::doctor(&root, &sup).await;
+            let v = call(CoreOp::Doctor, json!({})).await?;
             print_value(&v, json_out);
             Ok(if v["ok"].as_bool().unwrap_or(false) {
                 0
@@ -292,39 +334,36 @@ async fn run(cli: Cli, root: PathBuf) -> Result<i32> {
             port,
             description,
         } => {
-            let name = name.unwrap_or_else(|| id.clone());
-            let dir = pipeline::scaffold(&root, &id, &name, port, &description)?;
-            print_value(
-                &json!({"ok": true, "id": id, "dir": dir.display().to_string()}),
-                json_out,
-            );
+            let v = call(
+                CoreOp::New,
+                json!({"id": id, "name": name, "port": port, "description": description}),
+            )
+            .await?;
+            print_value(&v, json_out);
             Ok(0)
         }
         Cmd::Ports {
             cmd: PortsCmd::Check { port },
         } => {
-            let used = util::port_bound(port);
-            print_value(
-                &json!({"port": port, "used": used, "available": !used}),
-                json_out,
-            );
+            let v = call(CoreOp::PortsCheck, json!({"port": port})).await?;
+            print_value(&v, json_out);
             Ok(0)
         }
         Cmd::SelfTest => {
-            let r = checks::self_test();
+            let r = call(CoreOp::SelfTest, json!({})).await?;
             let failed = r
-                .iter()
-                .filter(|f| f.status == checks::Status::Fail)
-                .count();
-            print_value(&serde_json::to_value(&r)?, json_out);
+                .as_array()
+                .map(|a| a.iter().filter(|f| f["status"] == "fail").count())
+                .unwrap_or(0);
+            print_value(&r, json_out);
             Ok(if failed == 0 { 0 } else { 2 })
         }
         Cmd::Dashboard { port, ui } => {
             let port = port.unwrap_or(4445);
             let ui = ui.unwrap_or_else(|| root.join("dashboard/public"));
-            let sup = Arc::new(Supervisor::new(root.clone()));
             let client = reqwest::Client::new();
-            let studio = sitebox_rs::studio::StudioState::new(root.clone(), sup.clone(), client.clone());
+            let studio =
+                sitebox_rs::studio::StudioState::new(root.clone(), sup.clone(), client.clone());
             let state = DashState {
                 root: root.clone(),
                 ui,
@@ -378,86 +417,39 @@ fn print_report(rep: &checks::CheckReport, json_out: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_list(root: &Path, json_out: bool) -> Result<i32> {
-    let mut out = Vec::new();
-    for p in sitebox_rs::registry::manifests(root)? {
-        let dir = p.parent().unwrap_or(&p);
-        match Manifest::load(dir) {
-            Ok(m) => out.push(json!({
-                "id": m.site.id, "name": m.site.name, "port": m.site.port,
-                "serve": m.site.serve, "path": m.site.path,
-                "public": m.public_dir(root).display().to_string(),
-                "public_exists": m.public_dir(root).is_dir(),
-                "pipeline_steps": m.pipeline.len(),
-            })),
-            Err(e) => out.push(json!({"file": p.display().to_string(), "error": format!("{e:#}")})),
-        }
-    }
-    let v = json!({"root": root.display().to_string(), "count": out.len(), "sites": out});
+fn print_sites(v: &Value, json_out: bool) -> Result<()> {
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&v)?);
-    } else {
-        for s in v["sites"].as_array().cloned().unwrap_or_default() {
+        println!("{}", serde_json::to_string_pretty(v)?);
+        return Ok(());
+    }
+    for s in v["sites"].as_array().cloned().unwrap_or_default() {
+        if s["manifest"] == false {
             println!(
-                "{:<18} {:<22} :{:<5} {:<7} {}",
-                s["id"].as_str().unwrap_or("?"),
-                s["name"].as_str().unwrap_or(""),
-                s["port"],
-                s["serve"].as_str().unwrap_or(""),
-                if s["public_exists"].as_bool().unwrap_or(false) {
-                    ""
-                } else {
-                    "PUBLIC MISSING"
-                }
+                "{:<18} {}",
+                "INVALID",
+                s["error"].as_str().unwrap_or("manifest error")
             );
+            continue;
         }
-        println!("\n{} site(s) under {}", v["count"], root.display());
+        println!(
+            "{:<18} {:<22} :{:<5} {:<7} {}",
+            s["id"].as_str().unwrap_or("?"),
+            s["name"].as_str().unwrap_or(""),
+            s["port"],
+            s["serve"].as_str().unwrap_or(""),
+            if s["public_exists"].as_bool().unwrap_or(false) {
+                ""
+            } else {
+                "PUBLIC MISSING"
+            }
+        );
     }
-    Ok(0)
-}
-
-async fn cmd_verify(
-    root: &Path,
-    id: &str,
-    auto_start: bool,
-    url: Option<&str>,
-    json_out: bool,
-) -> Result<i32> {
-    let m = load(root, id)?;
-    let sup = Supervisor::new(root.to_path_buf());
-    let started = if url.is_none() && auto_start && !util::port_bound(m.site.port) {
-        Some(sup.start(&m).await?)
-    } else {
-        None
-    };
-    let base = url
-        .map(|u| u.to_string())
-        .unwrap_or_else(|| format!("http://127.0.0.1:{}", m.site.port));
-    let client = reqwest::Client::builder()
-        .no_gzip()
-        .timeout(std::time::Duration::from_secs(4))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-    let rep = checks::run_http(&base, &client).await;
-    if let Some(s) = &started {
-        if s.ok {
-            sup.stop(&m.site.id).await.ok();
-        }
-    }
-    print_report(&rep, json_out)?;
-    Ok(if rep.ok() { 0 } else { 2 })
+    println!("\n{} site(s) under {}", v["count"], v.get("root").and_then(|r| r.as_str()).unwrap_or(""));
+    Ok(())
 }
 
 fn cmd_logs(root: &Path, id: &str, lines: usize, json_out: bool) -> Result<i32> {
-    let path = root.join("logs").join(format!("{id}.jsonl"));
-    if !path.is_file() {
-        bail!("no logs at {}", path.display());
-    }
-    let body = std::fs::read_to_string(&path)?;
-    let all: Vec<Value> = body
-        .lines()
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect();
+    let all = tool_registry::read_log_file(root, id)?;
     let take: Vec<Value> = all.iter().rev().take(lines).rev().cloned().collect();
     if json_out {
         println!(
@@ -477,103 +469,79 @@ fn cmd_logs(root: &Path, id: &str, lines: usize, json_out: bool) -> Result<i32> 
     Ok(0)
 }
 
-fn cmd_import(source: &Path, work: &Path, json_out: bool) -> Result<i32> {
-    let mut cfg = SiteConfig::read(source).with_context(|| {
-        format!(
-            "read {}",
-            source.join(sitebox_rs::registry::REGISTRY_REL).display()
-        )
-    })?;
-    std::fs::create_dir_all(work.join("dashboard/data"))?;
-    std::fs::create_dir_all(work.join("sites"))?;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    use std::collections::BTreeSet;
 
-    let mut imported = Vec::new();
-    for site in &mut cfg.sites {
-        let abs = source.join(&site.path);
-        let server = abs.join("server.js");
-        let has_api = std::fs::read_to_string(&server)
-            .map(|t| t.contains("/api/"))
-            .unwrap_or(false);
-        let mut m = Manifest::from_site(site);
-        m.site.path = abs.to_string_lossy().to_string();
-        m.site.serve = if has_api {
-            "node".into()
-        } else {
-            "static".into()
-        };
-        let dir = work.join("sites").join(&site.id);
-        std::fs::create_dir_all(&dir)?;
-        m.save(&dir)?;
-        imported.push(json!({
-            "id": site.id, "serve": m.site.serve,
-            "public_exists": m.public_dir(work).is_dir(),
-            "has_server_js": server.is_file(),
-        }));
-        site.path = abs.to_string_lossy().to_string();
-    }
-    // The work registry points at the original folders; nothing under `source`
-    // is written by this command.
-    cfg.dashboard.name = cfg.dashboard.name.clone();
-    cfg.write(work)?;
-
-    let v = json!({
-        "source": source.display().to_string(),
-        "work": work.display().to_string(),
-        "sites": imported.len(),
-        "static": imported.iter().filter(|s| s["serve"] == "static").count(),
-        "node": imported.iter().filter(|s| s["serve"] == "node").count(),
-        "details": imported,
-    });
-    print_value(&v, json_out);
-    Ok(0)
-}
-
-fn cmd_golden(source: &Path, out: &Path, ids: Option<&str>, json_out: bool) -> Result<i32> {
-    let cfg = SiteConfig::read(source)?;
-    let wanted: Option<Vec<&str>> = ids.map(|s| s.split(',').map(|x| x.trim()).collect());
-    let mut rows = Vec::new();
-    for site in &cfg.sites {
-        if let Some(w) = &wanted {
-            if !w.contains(&site.id.as_str()) {
-                continue;
+    fn leaf_commands(cmd: &clap::Command, prefix: &str, out: &mut BTreeSet<String>) {
+        let subs: Vec<&clap::Command> = cmd
+            .get_subcommands()
+            .filter(|c| c.get_name() != "help")
+            .collect();
+        if subs.is_empty() {
+            if !prefix.is_empty() {
+                out.insert(prefix.to_string());
             }
+            return;
         }
-        let dir = source.join(&site.path);
-        let public = dir.join("public");
-        let mut files = 0usize;
-        let mut bytes = 0u64;
-        for e in walkdir::WalkDir::new(&public) {
-            let Ok(e) = e else { continue };
-            if e.file_type().is_file() {
-                files += 1;
-                bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
-            }
+        for sub in subs {
+            let next = if prefix.is_empty() {
+                sub.get_name().to_string()
+            } else {
+                format!("{prefix} {}", sub.get_name())
+            };
+            leaf_commands(sub, &next, out);
         }
-        let index = public.join("index.html");
-        let dims = dir.join("synd/dims.json");
-        let data = dir.join(format!("synd/{}-data.json", site.id));
-        rows.push(json!({
-            "id": site.id,
-            "port": site.port,
-            "path": site.path,
-            "files": files,
-            "bytes": bytes,
-            "index_sha256": if index.is_file() { util::sha256_file(&index).ok() } else { None },
-            "dims_sha256": if dims.is_file() { util::sha256_file(&dims).ok() } else { None },
-            "data_json": data.file_name().map(|n| n.to_string_lossy().to_string()),
-            "data_sha256": if data.is_file() { util::sha256_file(&data).ok() } else { None },
-        }));
     }
-    std::fs::create_dir_all(out)?;
-    let payload = json!({
-        "captured_at": util::now_iso(),
-        "source": source.display().to_string(),
-        "sites": rows,
-    });
-    std::fs::write(
-        out.join("golden.json"),
-        serde_json::to_string_pretty(&payload)? + "\n",
-    )?;
-    print_value(&payload, json_out);
-    Ok(0)
+
+    fn find_leaf<'a>(cmd: &'a clap::Command, path: &str) -> &'a clap::Command {
+        let mut cur = cmd;
+        for part in path.split(' ') {
+            cur = cur
+                .get_subcommands()
+                .find(|c| c.get_name() == part)
+                .unwrap_or_else(|| panic!("missing clap subcommand `{part}` in `{path}`"));
+        }
+        cur
+    }
+
+    #[test]
+    fn cli_subcommands_match_canonical_registry() {
+        let cmd = Cli::command();
+        let mut actual = BTreeSet::new();
+        leaf_commands(&cmd, "", &mut actual);
+        let expected: BTreeSet<String> = tool_registry::cli_commands()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(actual, expected, "CLI subcommands drifted from tool_registry");
+
+        for spec in tool_registry::specs() {
+            let Some(path) = spec.cli else { continue };
+            let clap_cmd = find_leaf(&cmd, path);
+            let actual_args: BTreeSet<String> = clap_cmd
+                .get_arguments()
+                .filter_map(|a| {
+                    let id = a.get_id().as_str();
+                    if matches!(id, "help" | "version" | "root" | "json") {
+                        None
+                    } else {
+                        Some(id.to_string())
+                    }
+                })
+                .collect();
+            let expected_args: BTreeSet<String> = spec
+                .args
+                .iter()
+                .filter(|a| a.cli)
+                .map(|a| a.name.to_string())
+                .collect();
+            assert_eq!(
+                actual_args, expected_args,
+                "CLI arguments for `{path}` drifted from tool_registry"
+            );
+        }
+    }
 }

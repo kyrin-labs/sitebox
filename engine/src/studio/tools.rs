@@ -23,466 +23,7 @@ const MAX_READ_LINES: usize = 400;
 const MAX_PROBE_WIDTHS: usize = 4;
 
 pub fn definitions() -> Value {
-    let design_ids = super::design::axis_ids_json();
-    json!([
-        {
-            "type": "function",
-            "function": {
-                "name": "sitebox_grep",
-                "description": "Find a literal string across the site's source files in one call. Use this to answer 'where does this text live' or 'how many pages have it' instead of reading files one by one.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "query": {"type": "string", "description": "literal text to find (at least 3 characters)"},
-                        "glob": {"type": "string", "description": "optional file pattern, e.g. public/*.html"},
-                        "ignore_case": {"type": "boolean"},
-                        "max": {"type": "integer", "description": "max matches, default 40"}
-                    },
-                    "required": ["query"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "sols_create_site",
-                "description": "Create a new SiteBox site (folder, manifest, archetype starter scaffold, registry entry, a free port), start it, and bind this conversation to it. Requires a recorded design for this site id from sols_design; refuses a five-axis combination already used by another site unless the design record has repeat_reason. Only available before a site is bound.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "id": {"type": "string", "description": "slug: lowercase letters, digits and dashes"},
-                        "name": {"type": "string"},
-                        "description": {"type": "string"},
-                        "port": {"type": "integer", "description": "optional; a free port in 4500-4899 is chosen otherwise"}
-                    },
-                    "required": ["id", "name"]
-                }
-            }
-        },
-        json!({
-            "type": "function",
-            "function": {
-                "name": "sols_rename_site",
-                "description": "Rename the site everywhere SiteBox shows it: the dashboard card (registry) and the site manifest. Use whenever the operator asks to change the app or site name — editing only the page <title> is not a rename.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "name": {"type": "string", "description": "New display name"},
-                        "description": {"type": "string", "description": "Optional new one-line description"}
-                    },
-                    "required": ["name"]
-                }
-            }
-        }),
-        {
-            "type": "function",
-            "function": {
-                "name": "sols_youtube",
-                "description": "Read a real YouTube channel: title, avatar, subscriber count and the most recent videos (id, title, thumbnail, views, published). Use it before building any page about a channel, then download the thumbnails with sols_asset.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "channel": {"type": "string", "description": "handle or URL, e.g. 9arm, @9arm, https://www.youtube.com/@9arm"},
-                        "limit": {"type": "integer", "description": "videos to return, 1-12, default 8"}
-                    },
-                    "required": ["channel"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "sols_steam",
-                "description": "Read the real Steam store front (Thai region): top sellers, new releases and current specials, with game id, name, original/final price in baht, discount percent and header image URL. Use it instead of scraping the store pages, then download the images with sols_asset.",
-                "parameters": {"type": "object", "properties": {
-                    "limit": {"type": "integer", "description": "items per category, 4-10, default 8"}
-                }}
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "sols_search",
-                "description": "Search the web through the configured SearXNG instance. Use for facts outside the site (companies, places, people, prices, domains, news). Returns titles, URLs and snippets.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "query": {"type": "string"},
-                        "count": {"type": "integer", "description": "1-10, default 5"},
-                        "language": {"type": "string", "description": "ISO code such as th or en; omit for auto"}
-                    },
-                    "required": ["query"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "sols_fetch",
-                "description": "Fetch one public http(s) page and return its readable text. Refuses private/local addresses. Use after a search when the snippet is not enough.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "url": {"type": "string"},
-                        "max_chars": {"type": "integer", "description": "500-20000, default 6000"},
-                        "render": {"type": "boolean", "description": "run the page in headless Chromium first (for JS apps)"}
-                    },
-                    "required": ["url"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "sols_import",
-                "description": "Copy a file the operator dropped into `<root>/imports/` into this site (images, data, logos). Use `sitebox_ls` after to confirm. Cannot read anywhere else on the machine.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "from": {"type": "string", "description": "path under imports/, e.g. field-notes/photo.jpg"},
-                        "to": {"type": "string", "description": "site-relative destination; default assets-raw/<file name>"}
-                    },
-                    "required": ["from"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "sitebox_build",
-                "description": "Run the site's pipeline (image resize, data generation) now and return each step's status. A build writes into public/, so run it before checking or verifying. Pass force when you changed the build script, which is not tracked as an input.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "force": {"type": "boolean", "description": "rerun steps whose inputs look unchanged"}
-                    }
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "sitebox_ls",
-                "description": "List files in the site (text and binary) with sizes. `sitebox_outline` only knows source files, so use this to see images under public/assets or anything else you or a tool wrote.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "dir": {"type": "string", "description": "site-relative folder, default the whole site"},
-                        "max": {"type": "integer", "description": "default 200"}
-                    }
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "sitebox_http",
-                "description": "Call a route on this site (localhost only) and return the status and body. Use it to test /api/ endpoints you just wrote — a 200 with the wrong JSON is still a bug.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "method": {"type": "string", "description": "GET or POST, default GET"},
-                        "path": {"type": "string", "description": "path on the site, e.g. /api/chat"},
-                        "body": {"type": "object", "description": "JSON body for POST"}
-                    },
-                    "required": ["path"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "sols_asset",
-                "description": "Download public photos (jpeg/png/webp/gif) into public/assets and return paths and pixel sizes. Pass one `url`, or `items` for a batch (up to 12). Only adds new files, never overwrites.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "url": {"type": "string"},
-                        "name": {"type": "string", "description": "file name without extension, e.g. feed-01"},
-                        "items": {
-                            "type": "array",
-                            "description": "batch form: [{url, name}]",
-                            "items": {"type": "object", "properties": {"url": {"type": "string"}, "name": {"type": "string"}}}
-                        }
-                    }
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "sitebox_probe",
-                "description": "Render pages at one or more widths and report layout numbers: elements wider than the viewport, clipped scroll containers, and text below 12px. Pass every route you changed in `routes` and desktop+mobile in `widths` (e.g. [375, 500, 1440]) — one call instead of one per page or width.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "route": {"type": "string", "description": "one path on the site, default /"},
-                        "routes": {"type": "array", "items": {"type": "string"}, "description": "up to 6 paths, probed in parallel, e.g. [\"/\", \"/registry/\", \"/cases/a.html\"]"},
-                        "width": {"type": "integer", "description": "single width, default 375 (the headless browser minimum is 500), max 1440; kept for backward compatibility"},
-                        "widths": {"type": "array", "items": {"type": "integer"}, "description": "up to 4 widths in one call, e.g. [375, 500, 1440]; overrides `width`"},
-                        "height": {"type": "integer", "description": "default 900"}
-                    }
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "sols_skills",
-                "description": "List the SiteBox skills bundled with you and the one-line rule for when each applies.",
-                "parameters": {"type": "object", "properties": {}}
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "sols_skill",
-                "description": "Read a bundled SiteBox skill before acting. The skill is the doctrine for that kind of work (design, data, create, verify, config, engine). Read it instead of guessing a workflow.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "name": {"type": "string", "description": "skill name, e.g. sitebox-design"},
-                        "file": {"type": "string", "description": "optional markdown file inside the skill; default SKILL.md"}
-                    },
-                    "required": ["name"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "sols_plan",
-                "description": "Show or update the operator-visible plan. Call it before the first action with 2-5 steps, then call it again as steps move between pending, doing and done.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "steps": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "text": {"type": "string"},
-                                    "status": {"type": "string", "enum": ["pending", "doing", "done"]}
-                                },
-                                "required": ["text"]
-                            }
-                        }
-                    },
-                    "required": ["steps"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "sitebox_site_kind",
-                "description": "Report how this site is produced (hand-authored, generated by a pipeline/build script, or node-backed) and which files are safe to edit.",
-                "parameters": {"type": "object", "properties": {}}
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "sitebox_outline",
-                "description": "Map a site's files. With no path: list source files and the outline of the main HTML page. With a path: sections, style/script blocks, functions, CSS rules, data keys with line ranges.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"path": {"type": "string", "description": "site-relative file path, e.g. public/index.html"}}
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "sitebox_read",
-                "description": "Read a line range of a site file. Returns numbered lines. Read the exact region before proposing a patch.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": {"type": "string"},
-                        "from": {"type": "integer", "description": "1-based first line (default 1)"},
-                        "to": {"type": "integer", "description": "last line, inclusive (default from+199, max 400 lines)"}
-                    },
-                    "required": ["path"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "sitebox_site_start",
-                "description": "Start the site this conversation is attached to. Use it when the site is stopped and you need a live page, HTTP checks or a screenshot, or when the user asks.",
-                "parameters": {"type": "object", "properties": {}}
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "sitebox_site_stop",
-                "description": "Stop the site this conversation is attached to. Only do this when the user asks: stopping a site takes it off the air until someone starts it again.",
-                "parameters": {"type": "object", "properties": {}}
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "sitebox_site_restart",
-                "description": "Restart the site this conversation is attached to, picking up a change to server.js or a manifest.",
-                "parameters": {"type": "object", "properties": {}}
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "sitebox_check",
-                "description": "Run the static check catalog (SB0xx) on the current site. Use before proposing when you need a baseline.",
-                "parameters": {"type": "object", "properties": {}}
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "sitebox_verify",
-                "description": "Run the HTTP checks (SB1xx) against the running site. Fails if the site is stopped.",
-                "parameters": {"type": "object", "properties": {}}
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "sitebox_shot",
-                "description": "Screenshot the running site with headless Chromium, if a browser is installed. When the configured model supports vision the PNG is attached to the result so you can look at it; otherwise the result carries a URL the operator can open and a note that vision is unavailable. Call desktop (1440) and mobile (500) in one round to critique a page.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "width": {"type": "integer", "description": "default 1440"},
-                        "height": {"type": "integer", "description": "default 900"},
-                        "route": {"type": "string", "description": "path on the site, default /"}
-                    }
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "sitebox_new_page",
-                "description": "Create a new HTML page by copying the shell (head, design tokens, body markers, header/nav, footer) of an existing page in the same site, then filling it with the sections you supply. Use this instead of writing a whole page in one patch: the call carries only the content, and the page already matches the site's recorded design. Afterwards patch the details (classes, imagery).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": {"type": "string", "description": "new file path, e.g. public/cases/ubong-2531.html"},
-                        "title": {"type": "string", "description": "page title and h1"},
-                        "description": {"type": "string", "description": "meta description, one sentence"},
-                        "template": {"type": "string", "description": "existing page to copy the shell from; default: index.html in the same folder, else public/index.html"},
-                        "back": {"type": "object", "properties": {"href": {"type": "string"}, "text": {"type": "string"}}, "description": "optional link before the footer, e.g. {href: '../index.html', text: '← กลับสารบัญ'}"},
-                        "sections": {
-                            "type": "array",
-                            "description": "page content in order; each becomes a section with an h2",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "heading": {"type": "string"},
-                                    "body": {"type": "string", "description": "one paragraph of real copy"},
-                                    "items": {"type": "array", "items": {"type": "string"}, "description": "optional bullet list"}
-                                },
-                                "required": ["heading", "body"]
-                            }
-                        }
-                    },
-                    "required": ["path", "title", "sections"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "sitebox_propose_patch",
-                "description": "Propose exact-substring edits. Each `old` must occur exactly `count` times in its file or the server refuses. Pass `path/old/new` for one, or `patches` for up to 12 in one call. The server stages each patch in a copy, runs the static checks, and queues it for the operator (or applies it during site creation).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": {"type": "string", "description": "site-relative file path"},
-                        "old": {"type": "string", "description": "exact existing text to replace, including indentation"},
-                        "new": {"type": "string", "description": "replacement text"},
-                        "count": {"type": "integer", "description": "exact number of occurrences of `old` (default 1)"},
-                        "reason": {"type": "string", "description": "one sentence: what this changes and why"},
-                        "create": {"type": "boolean", "description": "write a new file (send the whole content in `new`; no `old`)"},
-                        "patches": {
-                            "type": "array",
-                            "description": "batch form: [{path, old, new, count?, reason}]",
-                            "items": {"type": "object", "properties": {
-                                "path": {"type": "string"}, "old": {"type": "string"},
-                                "new": {"type": "string"}, "count": {"type": "integer"},
-                                "reason": {"type": "string"}, "create": {"type": "boolean"}
-                            }, "required": ["path", "new", "reason"]}
-                        }
-                    }
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "sols_design_index",
-                "description": "Show the structured design catalog (one id per axis: archetype, palette, type_pair, layout, signature, with concrete tokens) and the combinations recent sites used. Call this before choosing a look. Pick one id per axis that no other site used together.",
-                "parameters": {"type": "object", "properties": {}}
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "sols_design",
-                "description": "Record the five structured design axes for a site in design.json. Required before sols_create_site. Values must be catalog ids (not free text); the same five-axis combination as another site is rejected unless repeat_reason is given because the operator's brief explicitly asks for a repeat. The recorded design is a gate: the site must keep its tokens and markers (SB040).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "site": {"type": "string", "description": "site id this design belongs to (use the id you will pass to sols_create_site)"},
-                        "archetype": {"type": "string", "enum": design_ids["archetype"].clone(), "description": "archetype id from sols_design_index"},
-                        "palette": {"type": "string", "enum": design_ids["palette"].clone(), "description": "palette id from sols_design_index"},
-                        "type_pair": {"type": "string", "enum": design_ids["type_pair"].clone(), "description": "type_pair id from sols_design_index"},
-                        "layout": {"type": "string", "enum": design_ids["layout"].clone(), "description": "layout id from sols_design_index"},
-                        "signature": {"type": "string", "enum": design_ids["signature"].clone(), "description": "signature id from sols_design_index"},
-                        "repeat_reason": {"type": "string", "description": "only when the operator's brief explicitly asks to repeat another site's look; explain the brief request"}
-                    },
-                    "required": ["site", "archetype", "palette", "type_pair", "layout", "signature"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "sols_bee",
-                "description": "Send worker bees (1-4) to do independent work in parallel, then get their reports. A bee reads, greps, searches and fetches; it cannot edit files, apply patches or restart the site, and it does not see this conversation. Use for big jobs: research across several sources, a multi-page build, a clone that needs structure plus copy plus facts. Before a site exists it can still research the web and the skills (no site files). After the reports come back, make the edits yourself.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "tasks": {
-                            "type": "array",
-                            "description": "One self-contained assignment per bee. Max 4.",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "title": {"type": "string", "description": "3-6 words, shown in the UI"},
-                                    "brief": {"type": "string", "description": "The full assignment: what to find or write, the shape of the answer, the language, and what counts as done. The bee cannot see this chat."},
-                                    "effort": {"type": "string", "enum": ["quick", "deep"], "description": "quick = 4 rounds / 8 calls for a mechanical sweep or a narrow audit; deep (default) = 8 rounds / 14 calls for research or design."}
-                                },
-                                "required": ["title", "brief"]
-                            }
-                        }
-                    },
-                    "required": ["tasks"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "sols_board",
-                "description": "Read the scratchpad the bees wrote during this turn. Use it when a report is thin or when you want their raw findings without another swarm.",
-                "parameters": {"type": "object", "properties": {}}
-            }
-        }
-    ])
+    Value::Array(crate::tool_registry::studio_definitions())
 }
 
 /// Rename is an identity change, not a copy edit: the dashboard reads the
@@ -702,6 +243,9 @@ pub async fn shared_tool(
     args: &Value,
 ) -> Option<Result<Value>> {
     Some(match name {
+        "sitebox_schema" => Ok(json!({"ok": true, "schema": crate::tool_registry::schema_value()})),
+        "sitebox_doctor" => Ok(crate::tool_registry::doctor(&st.root, &st.sup).await),
+        "sitebox_ports_check" => Ok(crate::tool_registry::ports_check_value(args)),
         "sols_design_index" => Ok(super::design::list(st)),
         "sols_design" => super::design::record(st, args),
         "sols_skills" => tool_skills(),
@@ -1784,18 +1328,7 @@ pub fn touched_paths(v: &Value, out: &mut std::collections::HashSet<String>) {
 }
 
 pub fn is_read_only(name: &str) -> bool {
-    matches!(
-        name,
-        "sitebox_read"
-            | "sitebox_grep"
-            | "sitebox_ls"
-            | "sitebox_outline"
-            | "sitebox_check"
-            | "sitebox_verify"
-            | "sitebox_http"
-            | "sitebox_probe"
-            | "sitebox_shot"
-    )
+    crate::tool_registry::is_studio_read_only(name)
 }
 
 pub async fn read_only_site(
@@ -2357,9 +1890,24 @@ pub async fn execute(
                 "next": "If this is a source image, add an images pipeline step in sitebox.toml and run sitebox_build.",
             }))
         }
+        "sitebox_deploy" => {
+            let to = args.get("to").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if to.is_empty() {
+                bail!("`to` is required (local folder or user@host:/path)");
+            }
+            let dry = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+            let src = site.manifest.public_dir(&st.root);
+            let rep = if to.contains(':') {
+                crate::deploy::deploy_ssh(&src, to, dry)?
+            } else {
+                crate::deploy::deploy_local(&src, std::path::Path::new(to), dry)?
+            };
+            Ok(serde_json::to_value(rep)?)
+        }
         "sitebox_build" => {
             let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
-            let steps = crate::pipeline::apply(&site.manifest, &st.root, force, None)?;
+            let step = args.get("step").and_then(|v| v.as_str());
+            let steps = crate::pipeline::apply(&site.manifest, &st.root, force, step)?;
             let failed: Vec<String> = steps
                 .iter()
                 .filter(|s| s.status == "fail" || s.status == "blocked")
@@ -2378,6 +1926,27 @@ pub async fn execute(
     }
 }
 
+
+/// Dispatch a Studio tool from a stateless surface such as MCP. The caller
+/// supplies `id` for site-bound tools; conversation-only tools stay out of MCP.
+pub async fn execute_stateless(
+    st: &StudioState,
+    studio_name: &str,
+    args: &Value,
+) -> Result<Value> {
+    if crate::tool_registry::studio_needs_site(studio_name) {
+        let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if id.is_empty() {
+            bail!("`id` is required");
+        }
+        let site = super::site_ref(&st.root, id)?;
+        return execute(st, &site, "__mcp", studio_name, args, false).await;
+    }
+    if let Some(r) = shared_tool(st, "__mcp", None, studio_name, args).await {
+        return r;
+    }
+    bail!("`{studio_name}` is not available over MCP")
+}
 
 /// HTML-escape model text before it becomes markup.
 fn esc_html(s: &str) -> String {

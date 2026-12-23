@@ -73,8 +73,9 @@ upstream.
 - **Images are encoded once** — downscale-only WebP; `dims.json` is written from
   the files that shipped, and nothing is cropped
 - **Deploy by mirroring** — copy, delete extraneous files, then compare sha256
-- **MCP server** — 15 typed tools for agents (`sitebox_list`, `check`, `verify`,
-  `build`, `up`, …)
+- **One tool registry** — the CLI defines the engine commands; MCP and Studio
+  tools are derived from the same table (`sitebox_list`, `check`, `verify`, `build`,
+  `up`, design/probe/shot, …)
 - **Sols, the editing agent** — a docked panel in the dashboard and on every
   engine-served page. It proposes anchored patches, stages them in a copy, runs
   the checks, applies with a snapshot and undoes. Bundled SiteBox skills,
