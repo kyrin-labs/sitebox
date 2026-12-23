@@ -311,9 +311,10 @@ async fn file_response(
 ///
 /// Inline script + a tiny external file keeps the site's own markup untouched:
 /// the file on disk stays byte-identical, and only this response is different.
-/// Measures the served page in the browser that fetched it. The agent cannot
-/// see a screenshot, so it gets numbers instead: overflow, clipped scroll
-/// containers and text below the readable floor.
+/// Measures the served page in the browser that fetched it: overflow, clipped
+/// scroll containers and text below the readable floor. A model with vision
+/// also receives screenshots through `sitebox_shot`; the numeric probe remains
+/// the fallback when vision is unavailable.
 const PROBE_JS: &str = r#"
 (function(){
   function path(el){

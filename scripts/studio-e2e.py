@@ -172,20 +172,56 @@ class MockSearch(BaseHTTPRequestHandler):
 class MockLLM(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     last_system = ""
+    last_tools = []
+    max_images = 0
 
     def log_message(self, *a):
         pass
+
+    @staticmethod
+    def _is_tool_image(m):
+        c = m.get("content")
+        if isinstance(c, list):
+            return any(
+                isinstance(p, dict) and p.get("type") == "text"
+                and "Images returned by the tool result above" in str(p.get("text", ""))
+                for p in c
+            )
+        return False
 
     def do_POST(self):
         length = int(self.headers.get("content-length") or 0)
         body = json.loads(self.rfile.read(length) or b"{}")
         model = body.get("model", "")
         msgs = body.get("messages", [])
+        MockLLM.last_tools = body.get("tools") or []
+        # The 1x1 vision probe posts a tiny image request with max_tokens 8.
+        if body.get("max_tokens") == 8 and "image_url" in json.dumps(msgs):
+            raw = json.dumps({"choices": [{"message": {"role": "assistant", "content": "ok"}}]}).encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        img_count = 0
+        for m in msgs:
+            c = m.get("content")
+            if isinstance(c, list):
+                img_count += sum(1 for p in c if isinstance(p, dict) and p.get("type") == "image_url")
+        MockLLM.max_images = max(MockLLM.max_images, img_count)
         last_user = 0
         for i, m in enumerate(msgs):
-            if m.get("role") == "user":
+            if m.get("role") == "user" and not self._is_tool_image(m):
                 last_user = i
-        user_text = str(msgs[last_user].get("content") if msgs else "")
+        user_content = msgs[last_user].get("content") if msgs else ""
+        if isinstance(user_content, list):
+            user_text = " ".join(
+                str(p.get("text", "")) for p in user_content
+                if isinstance(p, dict) and p.get("type") == "text"
+            )
+        else:
+            user_text = str(user_content)
         MockLLM.last_system = str(msgs[0].get("content") if msgs else "")
         since = [m for m in msgs[last_user:] if m.get("role") == "tool"]
         n = len(since)
@@ -239,6 +275,23 @@ class MockLLM(BaseHTTPRequestHandler):
                 self._stream("Calling the site.", {"name": "sitebox_http", "arguments": json.dumps({"path": "/"})})
             else:
                 self._stream("Called it.", None)
+            return
+
+        if "shot test" in user_text:
+            if n == 0:
+                self._stream("Looking at the desktop page.", {"name": "sitebox_shot", "arguments": json.dumps({"width": 1440})})
+            elif n == 1:
+                self._stream("Looking at the mobile page.", {"name": "sitebox_shot", "arguments": json.dumps({"width": 500})})
+            else:
+                self._stream("Looked at desktop and mobile screenshots.", None)
+            return
+
+        if "probe widths test" in user_text:
+            if n == 0:
+                args = {"routes": ["/", "/extra.html"], "widths": [375, 500, 1440]}
+                self._stream("Probing routes at three widths.", {"name": "sitebox_probe", "arguments": json.dumps(args)})
+            else:
+                self._stream("Probed two routes at three widths.", None)
             return
 
         if "search test" in user_text:
@@ -478,6 +531,36 @@ def main():
 
     env = dict(os.environ)
     env["STUDIO_TOKEN"] = TOKEN
+    # A fake browser lets the E2E exercise real screenshot/probe paths without
+    # requiring Chromium: it writes a tiny PNG for --screenshot and returns a
+    # probe payload whose viewport matches --window-size for --dump-dom.
+    fake_chrome = SCRATCH / "fake-chrome.py"
+    fake_chrome.write_text('''#!/usr/bin/env python3
+import sys, json
+args = sys.argv[1:]
+out = None
+dump = False
+width = 500
+for a in args:
+    if a.startswith("--screenshot="):
+        out = a.split("=", 1)[1]
+    elif a == "--dump-dom":
+        dump = True
+    elif a.startswith("--window-size="):
+        try:
+            width = int(a.split("=", 1)[1].split(",")[0])
+        except Exception:
+            pass
+if dump:
+    payload = json.dumps({"viewport": width, "doc_width": width, "overflow": [], "clipped": [], "small_text": []})
+    sys.stdout.write("<html><body><p>" + ("fake page content " * 20) + "</p><pre id=\\"__sols_probe\\">" + payload + "</pre></body></html>")
+elif out:
+    with open(out, "wb") as f:
+        f.write(b"\\x89PNG\\r\\n\\x1a\\n" + b"fake-png" * 20)
+sys.exit(0)
+''')
+    fake_chrome.chmod(0o755)
+    env["CHROME"] = str(fake_chrome)
     # The test configures the gateway through the API; a deployment's AI_* env
     # would override it and point the mock at the wrong place.
     for k in ("AI_BASE_URL", "AI_MODEL", "AI_API_KEY"):
@@ -543,6 +626,20 @@ def main():
         check("SSE delivered tool events", "tool_start" in types and "tool_end" in types, types)
         check("SSE delivered patch + done", "patch" in types and "done" in types, types)
         check("page context reaches the prompt", "/books" in MockLLM.last_system, MockLLM.last_system[:60])
+        probe_def = next((t.get("function", {}) for t in MockLLM.last_tools
+                          if t.get("function", {}).get("name") == "sitebox_probe"), {})
+        shot_def = next((t.get("function", {}) for t in MockLLM.last_tools
+                         if t.get("function", {}).get("name") == "sitebox_shot"), {})
+        check("probe schema accepts widths and keeps width",
+              "widths" in (probe_def.get("parameters", {}).get("properties") or {})
+              and "width" in (probe_def.get("parameters", {}).get("properties") or {}), probe_def)
+        check("shot schema advertises attached vision image",
+              "vision" in (shot_def.get("description") or "").lower()
+              and "attach" in (shot_def.get("description") or "").lower(), shot_def)
+        check("prompt documents multi-width probe and screenshot critique",
+              "widths: [375, 500, 1440]" in MockLLM.last_system
+              and "sitebox_shot" in MockLLM.last_system
+              and "desktop" in MockLLM.last_system.lower(), MockLLM.last_system[:120])
         if patch:
             check("patch pending", patch.get("status") == "pending", patch.get("status"))
             check("diff shows the change", "+  <h1>Demo Site</h1>" in patch.get("diff", ""), patch.get("diff"))
@@ -689,6 +786,58 @@ def main():
             if "status" in blob8:
                 break
         check("http tool reports the status", '"status":200' in blob8.replace(" ", ""), blob8[:160])
+
+        print("── P2g: Sols sees screenshots and probes multiple widths")
+        MockLLM.max_images = 0
+        s, th9, _ = req(base + "/api/studio/threads", "POST", {"site_id": "demo"}, token=TOKEN)
+        for _ in range(40):
+            sc, _, _ = req(base + "/api/studio/chat", "POST", {"thread_id": th9["id"], "message": "shot test"}, token=TOKEN)
+            if sc != 409:
+                break
+            time.sleep(0.4)
+        m9 = {}
+        for _ in range(100):
+            time.sleep(0.25)
+            m9 = req(base + f"/api/studio/threads/{th9['id']}/messages", token=TOKEN)[1]
+            if any("Looked at desktop" in (m.get("content") or "") for m in m9["messages"]):
+                break
+        shot_results = []
+        for m in m9.get("messages", []):
+            if m.get("role") == "tool" and m.get("name") == "sitebox_shot":
+                try:
+                    shot_results.append(json.loads(m.get("content") or "{}"))
+                except Exception:
+                    pass
+        check("shot results report an attached image",
+              len(shot_results) >= 2 and all(r.get("attached") == 1 and r.get("images") for r in shot_results),
+              shot_results)
+        check("vision model received the screenshot images", MockLLM.max_images >= 2, MockLLM.max_images)
+
+        s, th10, _ = req(base + "/api/studio/threads", "POST", {"site_id": "demo"}, token=TOKEN)
+        for _ in range(40):
+            sc, _, _ = req(base + "/api/studio/chat", "POST", {"thread_id": th10["id"], "message": "probe widths test"}, token=TOKEN)
+            if sc != 409:
+                break
+            time.sleep(0.4)
+        m10 = {}
+        for _ in range(100):
+            time.sleep(0.25)
+            m10 = req(base + f"/api/studio/threads/{th10['id']}/messages", token=TOKEN)[1]
+            if any("Probed two routes" in (m.get("content") or "") for m in m10["messages"]):
+                break
+        probe_res = {}
+        for m in m10.get("messages", []):
+            if m.get("role") == "tool" and m.get("name") == "sitebox_probe":
+                try:
+                    probe_res = json.loads(m.get("content") or "{}")
+                except Exception:
+                    pass
+        pages = probe_res.get("pages") or []
+        check("probe call returns every route x width",
+              probe_res.get("widths") == [375, 500, 1440] and len(pages) == 6
+              and {p.get("width") for p in pages} == {375, 500, 1440}
+              and {p.get("route") for p in pages} == {"/", "/extra.html"},
+              probe_res)
         req(base + "/api/sites/demo/stop", "POST", {}, token=TOKEN)
 
         print("── P2/P3: a patch that breaks a check rolls back")

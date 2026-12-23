@@ -381,7 +381,7 @@ impl agent::Host for SolsHost<'_> {
             name,
             "sitebox_propose_patch" | "sols_create_site" | "sitebox_new_page" | "sitebox_build"
         ) {
-            self.state.mutated += 1;
+            self.state.mark_mutated();
         }
         let site = current_site(self.st, self.thread_id)?;
         let result = match site.as_ref() {
@@ -400,6 +400,19 @@ impl agent::Host for SolsHost<'_> {
             Ok(v) => v,
             Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
         };
+        let image_paths = vision::image_paths_from_result(&value);
+        if name == "sitebox_shot" {
+            if !image_paths.is_empty() {
+                let w = value.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                self.state.mark_look(w);
+            } else if value.get("vision").and_then(|v| v.as_bool()) == Some(false)
+                || value.get("vision_error").is_some()
+            {
+                // No vision (or no way to probe it): never demand a look that
+                // cannot happen. The turn keeps its numeric probes and checks.
+                self.state.critique_unavailable = true;
+            }
+        }
         tools::touched_paths(&value, &mut self.state.touched);
         if name == "sitebox_propose_patch" {
             self.patches_proposed += value
@@ -413,25 +426,39 @@ impl agent::Host for SolsHost<'_> {
             self.thread_id,
             json!({"type":"tool_end","name":name,"call_id":call_id,"ok":value.get("ok").and_then(|v| v.as_bool()).unwrap_or(true),"result":short(&value)}),
         );
+        let clip_chars = match name {
+            "sols_bee" | "sitebox_probe" => 24_000,
+            _ => 6_000,
+        };
         store::append_msg(
             self.st,
             self.thread_id,
             &store::Message {
                 role: "tool".into(),
                 // A swarm returns several reports at once; clipping them to the
-                // single-tool budget silently drops the later bees.
-                content: clip(
-                    &value.to_string(),
-                    if name == "sols_bee" { 24_000 } else { 6_000 },
-                ),
+                // single-tool budget silently drops the later bees. A
+                // multi-width probe has the same problem.
+                content: clip(&value.to_string(), clip_chars),
                 tool_calls: None,
                 tool_call_id: Some(call_id.to_string()),
                 name: Some(name.to_string()),
                 ts: util::now_iso(),
-                images: None,
+                images: if image_paths.is_empty() {
+                    None
+                } else {
+                    Some(image_paths)
+                },
             },
         )?;
         Ok(value)
+    }
+
+    async fn tool_images(&mut self, _call_id: &str, _name: &str, result: &Value) -> Vec<Value> {
+        let paths = vision::image_paths_from_result(result);
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        vision::image_parts(&self.st.data, &paths)
     }
 
     async fn on_assistant(&mut self, text: &str, calls: &[Value]) -> Result<()> {
@@ -470,7 +497,12 @@ impl agent::Host for SolsHost<'_> {
             messages.push(json!({"role": "system", "content": n.message()}));
         }
         if let Some(n) = turn::before_round(&mut self.state, &self.req, round) {
-            emit(&self.st.events, self.thread_id, json!({"type":"nudge","stuck":true}));
+            let payload = match &n {
+                turn::Nudge::Stuck(_) => json!({"type":"nudge","stuck":true}),
+                turn::Nudge::Critique => json!({"type":"nudge","critique":true}),
+                _ => json!({"type":"nudge"}),
+            };
+            emit(&self.st.events, self.thread_id, payload);
             messages.push(json!({"role": "system", "content": n.message()}));
         }
         Ok(())
@@ -480,6 +512,7 @@ impl agent::Host for SolsHost<'_> {
         if let Some(n) = turn::after_round(&mut self.state, &self.req, self.round) {
             let payload = match &n {
                 turn::Nudge::Missing(list) => json!({"type":"nudge","missing":list.join(", ")}),
+                turn::Nudge::Critique => json!({"type":"nudge","critique":true}),
                 _ => json!({"type":"nudge"}),
             };
             emit(&self.st.events, self.thread_id, payload);
@@ -524,11 +557,11 @@ async fn run_turn_inner(
         bail!("agent is not configured: set base URL and model in Studio settings");
     }
     // Creating a site is a bigger piece of work than one edit (scaffold, read,
-    // several patches, checks, screenshot), so that turn gets a higher ceiling.
+    // several patches, checks, probe, desktop+mobile screenshots, critique).
+    // The extra rounds keep that loop inside the ceiling instead of stopping
+    // just before the look.
     let base = settings.max_rounds.unwrap_or(16);
-    // A build that touches five pages needs more than an edit: measured runs
-    // used 20 rounds and still had to stop before probing.
-    let max_rounds = (if auto_apply { base.max(26) } else { base }).clamp(1, 32) as usize;
+    let max_rounds = (if auto_apply { base.max(30) } else { base }).clamp(1, 32) as usize;
     // Two extra rounds are the policy's nudge allowance, not model budget.
     let rounds = max_rounds + 2;
     let turn_no = store::messages(st, thread_id)?
@@ -538,6 +571,12 @@ async fn run_turn_inner(
 
     let site = current_site(st, thread_id)?;
     let messages = build_messages(st, thread_id, site.as_ref())?;
+    let mut state = turn::State::default();
+    // A look is only useful if a browser can capture and the model can see.
+    // An uncached vision answer stays optimistic until the first shot probes
+    // it; a failed shot flips it off in dispatch.
+    state.critique_unavailable = shot::browser().is_none()
+        || vision::cached_support(st, &settings) == Some(false);
     let mut host = SolsHost {
         st,
         thread_id,
@@ -545,7 +584,7 @@ async fn run_turn_inner(
         auto_apply,
         turn_no,
         req: turn::Request::new(user_msg, rounds),
-        state: turn::State::default(),
+        state,
         queued: None,
         round: 0,
         tool_ms: 0,
@@ -663,24 +702,27 @@ fn build_messages(st: &StudioState, thread_id: &str, site: Option<&SiteRef>) -> 
     })];
     let hist = store::messages(st, thread_id)?;
     let start = hist.len().saturating_sub(24);
+    let mut pending_tool_images: Vec<String> = Vec::new();
     for m in &hist[start..] {
+        if m.role != "tool" && !pending_tool_images.is_empty() {
+            if let Some(msg) = vision::tool_image_message(&st.data, &pending_tool_images) {
+                out.push(msg);
+            }
+            pending_tool_images.clear();
+        }
         let mut obj = json!({"role": m.role, "content": clip(&m.content, 4000)});
         if m.role == "user" {
             let imgs = m.images.clone().unwrap_or_default();
-            let mut parts: Vec<Value> = Vec::new();
-            for rel in imgs.iter().take(4) {
-                let p = st.data.join(rel);
-                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
-                if std::fs::metadata(&p).map(|m| m.len() <= 4 * 1024 * 1024).unwrap_or(false) {
-                    if let Some(url) = vision::data_url_of(&p, ext) {
-                        parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
-                    }
-                }
-            }
+            let parts = vision::image_parts(&st.data, &imgs);
             if !parts.is_empty() {
                 let mut all = vec![json!({"type": "text", "text": clip(&m.content, 4000)})];
                 all.extend(parts);
                 obj["content"] = json!(all);
+            }
+        }
+        if m.role == "tool" {
+            if let Some(imgs) = &m.images {
+                pending_tool_images.extend(imgs.iter().cloned());
             }
         }
         if let Some(calls) = &m.tool_calls {
@@ -696,6 +738,11 @@ fn build_messages(st: &StudioState, thread_id: &str, site: Option<&SiteRef>) -> 
             obj["name"] = json!(n);
         }
         out.push(obj);
+    }
+    if !pending_tool_images.is_empty() {
+        if let Some(msg) = vision::tool_image_message(&st.data, &pending_tool_images) {
+            out.push(msg);
+        }
     }
     Ok(prune_orphan_tool_calls(out))
 }
@@ -827,5 +874,65 @@ mod tests {
         let kept = prune_orphan_tool_calls(out);
         assert_eq!(kept.len(), 5, "{kept:?}");
         assert_eq!(kept_ids(&kept), vec!["call_a", "call_b", "call_c"]);
+    }
+
+    #[tokio::test]
+    async fn build_messages_replays_tool_screenshots_as_image_parts() {
+        use super::{build_messages, StudioState};
+        use crate::studio::store;
+        use crate::supervisor::Supervisor;
+        use std::sync::Arc;
+
+        let root = std::env::temp_dir().join(format!("sitebox-replay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let st = StudioState::new(root.clone(), Arc::new(Supervisor::new(root.clone())), reqwest::Client::new());
+        let thread = store::create(&st, "", "replay").unwrap();
+        store::append_msg(&st, &thread.id, &store::Message::new("user", "look at the page")).unwrap();
+        let calls = vec![json!({"id":"call_shot","type":"function","function":{"name":"sitebox_shot","arguments":"{}"}})];
+        store::append_msg(
+            &st,
+            &thread.id,
+            &store::Message {
+                role: "assistant".into(),
+                content: String::new(),
+                tool_calls: Some(calls),
+                tool_call_id: None,
+                name: None,
+                ts: crate::util::now_iso(),
+                images: None,
+            },
+        )
+        .unwrap();
+        let shot_dir = st.data.join("shots/demo");
+        std::fs::create_dir_all(&shot_dir).unwrap();
+        std::fs::write(shot_dir.join("s.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        store::append_msg(
+            &st,
+            &thread.id,
+            &store::Message {
+                role: "tool".into(),
+                content: json!({"ok": true, "images": ["shots/demo/s.png"]}).to_string(),
+                tool_calls: None,
+                tool_call_id: Some("call_shot".into()),
+                name: Some("sitebox_shot".into()),
+                ts: crate::util::now_iso(),
+                images: Some(vec!["shots/demo/s.png".into()]),
+            },
+        )
+        .unwrap();
+
+        let messages = build_messages(&st, &thread.id, None).unwrap();
+        let roles: Vec<&str> = messages
+            .iter()
+            .filter_map(|m| m["role"].as_str())
+            .collect();
+        assert_eq!(roles, vec!["system", "user", "assistant", "tool", "user"], "{messages:?}");
+        let image_msg = messages.last().unwrap();
+        let parts = image_msg["content"].as_array().expect("content parts");
+        assert_eq!(parts[0]["text"], super::vision::TOOL_IMAGE_NOTE);
+        assert_eq!(parts[1]["type"], "image_url");
+        assert!(parts[1]["image_url"]["url"].as_str().unwrap().starts_with("data:image/png;base64,"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

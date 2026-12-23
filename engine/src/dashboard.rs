@@ -955,7 +955,7 @@ async fn studio_chat(State(st): State<DashState>, Json(body): Json<Value>) -> Re
         .cloned()
         .unwrap_or_default();
     if !raw_images.is_empty() {
-        if raw_images.len() > 4 {
+        if raw_images.len() > studio::vision::MAX_IMAGES {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({"error": "at most 4 images per message"})),
@@ -1006,7 +1006,7 @@ async fn studio_chat(State(st): State<DashState>, Json(body): Json<Value>) -> Re
                 )
                     .into_response();
             };
-            if bytes.len() > 8 * 1024 * 1024 {
+            if bytes.len() > studio::vision::MAX_IMAGE_BYTES {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(json!({"error": "each image must be at most 8 MB"})),

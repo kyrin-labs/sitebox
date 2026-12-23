@@ -12,11 +12,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::patch::PatchSpec;
-use super::{config, outline, shot, site_path, skills, stage, store, SiteRef, StudioState};
+use super::{config, outline, shot, site_path, skills, stage, store, vision, SiteRef, StudioState};
 use crate::checks;
 use crate::util;
 
 const MAX_READ_LINES: usize = 400;
+/// One probe call covers routes x widths; keep the matrix bounded so a single
+/// tool result stays useful and headless Chromium is not asked for dozens of
+/// renders at once.
+const MAX_PROBE_WIDTHS: usize = 4;
 
 pub fn definitions() -> Value {
     json!([
@@ -207,13 +211,14 @@ pub fn definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "sitebox_probe",
-                "description": "Render pages at a given width and report layout numbers: elements wider than the viewport, clipped scroll containers, and text below 12px. Pass every route you changed in one call with `routes` — one round instead of one per page.",
+                "description": "Render pages at one or more widths and report layout numbers: elements wider than the viewport, clipped scroll containers, and text below 12px. Pass every route you changed in `routes` and desktop+mobile in `widths` (e.g. [375, 500, 1440]) — one call instead of one per page or width.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "route": {"type": "string", "description": "one path on the site, default /"},
                         "routes": {"type": "array", "items": {"type": "string"}, "description": "up to 6 paths, probed in parallel, e.g. [\"/\", \"/registry/\", \"/cases/a.html\"]"},
-                        "width": {"type": "integer", "description": "default 500 (the headless browser minimum), max 1440"},
+                        "width": {"type": "integer", "description": "single width, default 375 (the headless browser minimum is 500), max 1440; kept for backward compatibility"},
+                        "widths": {"type": "array", "items": {"type": "integer"}, "description": "up to 4 widths in one call, e.g. [375, 500, 1440]; overrides `width`"},
                         "height": {"type": "integer", "description": "default 900"}
                     }
                 }
@@ -345,7 +350,7 @@ pub fn definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "sitebox_shot",
-                "description": "Screenshot the running site with headless Chromium, if a browser is installed. Returns a URL the operator can open.",
+                "description": "Screenshot the running site with headless Chromium, if a browser is installed. When the configured model supports vision the PNG is attached to the result so you can look at it; otherwise the result carries a URL the operator can open and a note that vision is unavailable. Call desktop (1440) and mobile (500) in one round to critique a page.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1628,6 +1633,125 @@ fn extract_probe(dom: &str) -> Option<Value> {
     serde_json::from_str(&decoded).ok()
 }
 
+/// `widths` is the new multi-width form; `width` (single integer) stays the
+/// backward-compatible path and keeps its existing default. Each width is
+/// clamped to 320..1440, deduplicated and capped so the result stays bounded.
+fn parse_probe_widths(args: &Value) -> Vec<u32> {
+    let mut raw: Vec<u32> = Vec::new();
+    if let Some(a) = args.get("widths").and_then(|v| v.as_array()) {
+        for v in a {
+            if let Some(n) = v.as_u64() {
+                raw.push(n as u32);
+            }
+        }
+    }
+    if raw.is_empty() {
+        match args.get("width") {
+            Some(Value::Array(a)) => {
+                for v in a {
+                    if let Some(n) = v.as_u64() {
+                        raw.push(n as u32);
+                    }
+                }
+            }
+            Some(v) => {
+                if let Some(n) = v.as_u64() {
+                    raw.push(n as u32);
+                }
+            }
+            None => {}
+        }
+    }
+    if raw.is_empty() {
+        raw.push(375);
+    }
+    let mut out: Vec<u32> = Vec::new();
+    for w in raw {
+        let w = w.clamp(320, 1440);
+        if !out.contains(&w) {
+            out.push(w);
+        }
+        if out.len() >= MAX_PROBE_WIDTHS {
+            break;
+        }
+    }
+    if out.is_empty() {
+        out.push(375);
+    }
+    out
+}
+
+fn page_is_clean(p: &Value) -> bool {
+    p.get("error").is_none()
+        && p.get("overflow")
+            .and_then(|v| v.as_array())
+            .map(|a| a.is_empty())
+            .unwrap_or(true)
+        && p.get("clipped")
+            .and_then(|v| v.as_array())
+            .map(|a| a.is_empty())
+            .unwrap_or(true)
+        && p.get("small_text")
+            .and_then(|v| v.as_array())
+            .map(|a| a.is_empty())
+            .unwrap_or(true)
+}
+
+/// Keep the single-width top-level shape (`route`, `viewport`, `overflow`, …
+/// on the root) and add `widths` + per-page `width`. Multi-width callers read
+/// the flat `pages` array; each entry says which width it belongs to.
+fn probe_result(widths: &[u32], height: u32, mut pages: Vec<Value>) -> Value {
+    for p in pages.iter_mut() {
+        let clean = page_is_clean(p);
+        if let Some(o) = p.as_object_mut() {
+            o.insert("ok".into(), json!(clean));
+        }
+    }
+    let clean = pages.iter().all(page_is_clean);
+    let mut out = pages.first().cloned().unwrap_or_else(|| json!({}));
+    if let Some(o) = out.as_object_mut() {
+        o.insert("ok".into(), json!(clean));
+        o.insert("widths".into(), json!(widths));
+        o.insert("height".into(), json!(height));
+        o.insert("pages".into(), json!(pages));
+        let note = if widths.len() > 1 {
+            "One call probed every route at every requested width; each page in `pages` carries its `width`. Anything in `overflow` or `clipped` at any width is a visible bug; `small_text` lists text under 12px."
+        } else {
+            "One call probed every route. Anything in `overflow` or `clipped` is a visible bug at this width; `small_text` lists text under 12px."
+        };
+        o.insert("note".into(), json!(note));
+    }
+    out
+}
+
+/// Layer vision capability onto a successful screenshot result. A missing,
+/// unsupported or errored vision probe never fails the screenshot: the
+/// operator URL stays useful and the model is told to rely on probe numbers.
+fn apply_shot_vision(
+    mut out: Value,
+    vision: Option<bool>,
+    rel: Option<String>,
+    vision_error: Option<String>,
+) -> Value {
+    let attached = vision == Some(true) && rel.is_some();
+    if let Some(o) = out.as_object_mut() {
+        o.insert("vision".into(), json!(vision.unwrap_or(false)));
+        o.insert("attached".into(), json!(if attached { 1 } else { 0 }));
+        if attached {
+            o.insert("images".into(), json!([rel.unwrap_or_default()]));
+            o.insert("note".into(), json!("Screenshot attached to this result; look at it before deciding or proposing another patch."));
+        } else if let Some(e) = vision_error {
+            o.insert("vision_error".into(), json!(e));
+            o.insert("note".into(), json!("Screenshot saved at `url` for the operator, not attached to the model (vision check failed). Rely on sitebox_probe for layout numbers."));
+        } else if vision == Some(false) {
+            o.insert("note".into(), json!("The configured model cannot see images, so the screenshot was saved at `url` for the operator. Use sitebox_probe for layout numbers."));
+        } else {
+            o.insert("note".into(), json!("Screenshot saved at `url` for the operator; no image was attached."));
+        }
+    }
+    out
+}
+
 
 /// Read-only site surface. A bee reaches the site through this seam and never
 /// through the writer dispatcher, so a worker cannot patch, build or spawn.
@@ -1983,7 +2107,8 @@ pub async fn read_only_site(
                 );
             }
             // A build touches several pages; probing them one call at a time
-            // costs a model round each, which is the expensive part.
+            // (or one width per call) costs a model round each, which is the
+            // expensive part. One call now covers routes x widths.
             let mut routes: Vec<String> = args
                 .get("routes")
                 .and_then(|v| v.as_array())
@@ -2013,38 +2138,41 @@ pub async fn read_only_site(
                     }
                 })
                 .collect();
-            let width = args
-                .get("width")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(375)
-                .clamp(320, 1440) as u32;
+            let widths = parse_probe_widths(args);
             let height = args
                 .get("height")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(900)
                 .clamp(480, 2000) as u32;
             let port = site.manifest.site.port;
-            let urls: Vec<String> = routes
-                .iter()
-                .map(|r| {
+            let mut jobs = Vec::new();
+            for (wi, w) in widths.iter().enumerate() {
+                for (ri, r) in routes.iter().enumerate() {
                     let join = if r.contains('?') { '&' } else { '?' };
-                    format!("http://127.0.0.1:{port}{r}{join}sols_probe=1")
+                    let url = format!("http://127.0.0.1:{port}{r}{join}sols_probe=1");
+                    jobs.push((wi, ri, *w, r.clone(), url));
+                }
+            }
+            use futures_util::StreamExt as _;
+            let mut done = futures_util::stream::iter(jobs)
+                .map(|(wi, ri, w, route, url)| async move {
+                    let dom = shot::dump_dom_at(&url, w, height).await;
+                    (wi, ri, w, route, url, dom)
                 })
-                .collect();
-            let doms = futures_util::future::join_all(
-                urls.iter().map(|u| shot::dump_dom_at(u, width, height)),
-            )
-            .await;
+                .buffer_unordered(6)
+                .collect::<Vec<_>>()
+                .await;
+            done.sort_by_key(|(wi, ri, ..)| (*wi, *ri));
             let mut pages = Vec::new();
-            let mut first: Option<Value> = None;
-            for (i, dom) in doms.into_iter().enumerate() {
+            for (_, _, w, route, url, dom) in done {
                 let found = match dom {
                     Ok(d) => match extract_probe(&d) {
                         Some(f) => f,
                         None => {
                             pages.push(json!({
-                                "route": routes[i],
-                                "url": urls[i],
+                                "route": route,
+                                "width": w,
+                                "url": url,
                                 "error": "the probe script did not run; is this page served by SiteBox?"
                             }));
                             continue;
@@ -2052,40 +2180,27 @@ pub async fn read_only_site(
                     },
                     Err(e) => {
                         pages.push(json!({
-                            "route": routes[i],
-                            "url": urls[i],
+                            "route": route,
+                            "width": w,
+                            "url": url,
                             "error": format!("{e:#}")
                         }));
                         continue;
                     }
                 };
                 let page = json!({
-                    "route": routes[i],
-                    "url": urls[i],
+                    "route": route,
+                    "width": w,
+                    "url": url,
                     "viewport": found.get("viewport"),
                     "doc_width": found.get("doc_width"),
                     "overflow": found.get("overflow").cloned().unwrap_or(json!([])),
                     "clipped": found.get("clipped").cloned().unwrap_or(json!([])),
                     "small_text": found.get("small_text").cloned().unwrap_or(json!([])),
                 });
-                if first.is_none() {
-                    first = Some(page.clone());
-                }
                 pages.push(page);
             }
-            let clean = pages.iter().all(|p| {
-                p.get("error").is_none()
-                    && p.get("overflow").and_then(|v| v.as_array()).map(|a| a.is_empty()).unwrap_or(true)
-                    && p.get("clipped").and_then(|v| v.as_array()).map(|a| a.is_empty()).unwrap_or(true)
-                    && p.get("small_text").and_then(|v| v.as_array()).map(|a| a.is_empty()).unwrap_or(true)
-            });
-            let mut out = first.unwrap_or_else(|| json!({}));
-            if let Some(o) = out.as_object_mut() {
-                o.insert("ok".into(), json!(clean));
-                o.insert("pages".into(), json!(pages));
-                o.insert("note".into(), json!("One call probed every route. Anything in `overflow` or `clipped` is a visible bug at this width; `small_text` lists text under 12px."));
-            }
-            Ok(out)
+            Ok(probe_result(&widths, height, pages))
         }
 "sitebox_shot" => {
             let width = args.get("width").and_then(|v| v.as_u64()).unwrap_or(1440) as u32;
@@ -2097,7 +2212,43 @@ pub async fn read_only_site(
                     site.id
                 );
             }
-            shot::capture(st, &site.id, site.manifest.site.port, width, height, route).await
+            let out = shot::capture(st, &site.id, site.manifest.site.port, width, height, route).await?;
+            // The screenshot file lives under the studio data dir (shots/...).
+            // A relative path stays small in the persisted tool message; the
+            // model turn gets a data URL assembled separately.
+            let mut rel = out
+                .get("path")
+                .and_then(|v| v.as_str())
+                .and_then(|p| Path::new(p).strip_prefix(&st.data).ok())
+                .map(|p| p.to_string_lossy().replace('\\', "/"));
+            if let Some(r) = &rel {
+                let too_big = st
+                    .data
+                    .join(r)
+                    .metadata()
+                    .map(|m| m.len() > vision::MAX_IMAGE_BYTES as u64)
+                    .unwrap_or(true);
+                if too_big {
+                    rel = None;
+                }
+            }
+            let settings = config::Settings::load(&st.root);
+            let (vision_status, vision_err) = if settings.configured() {
+                match vision::supported(st, &settings).await {
+                    Ok(v) => (Some(v), None),
+                    Err(e) => (None, Some(format!("{e:#}"))),
+                }
+            } else {
+                (None, Some("agent is not configured".to_string()))
+            };
+            // If the model can see but the file exceeded the attachment limit,
+            // say why rather than silently dropping the image.
+            let err = if vision_status == Some(true) && rel.is_none() {
+                Some("screenshot exceeds the 8 MB image limit".to_string())
+            } else {
+                vision_err
+            };
+            Ok(apply_shot_vision(out, vision_status, rel, err))
         }
         other => bail!("`{other}` is not a read-only site tool"),
     }
@@ -2705,8 +2856,9 @@ You are the only writer; bees are your readers. `sols_bee` runs 1-4 workers at o
 - Cite the result URL you used. Snippets are search results, not verified facts; if the search returns nothing, say so in one line instead of guessing.
 - `sols_fetch` opens one result when its snippet is not enough. Only fetch a URL the request is about or a search returned.
 - You do have search. Never tell the operator you have no search tool.
-- Before you call a page finished, run `sitebox_probe` at width 500 (the browser minimum) with every route you changed in `routes` — one call, not one per page. Anything it reports as wider than the viewport, clipped, or under 12px is a bug: fix it and probe again.
-- Every tool call costs a model round. Batch reads, grep and probes; probe once after a batch of patches, not after each patch.
+- Before you call a page finished, run `sitebox_probe` with every route you changed in `routes` at all three widths in `widths: [375, 500, 1440]` — one call, not one per page or one per width. Anything it reports as wider than the viewport, clipped, or under 12px at any width is a bug: fix it and probe again.
+- Look at your own rendered page before finishing or proposing another batch of patches: call `sitebox_shot` twice in one round — desktop (`width: 1440`) and mobile (`width: 500`) — and inspect the attached images. `sitebox_shot` attaches the screenshot PNG to the result when the model supports vision; if it says vision is unsupported, rely on `sitebox_probe` numbers instead. Fix cropped/overlapping text, broken images, spacing or contrast you can see, then re-shoot.
+- Every tool call costs a model round. Batch reads, grep, probes and the two screenshots; probe once after a batch of patches, not after each patch.
 - Research budget: at most 3 searches and 4 fetches before you act. A JS app returns a shell; fetch it once with \`render\`: true instead of touring ten URLs.
 - When the operator asks for a site that emulates a product, build the product's own surface (the chat panel, the character grid, the flow a user would touch), never an article about it. Use a new brand name and your own copy; never reuse the reference's name, logo or screenshots.
 
@@ -2771,6 +2923,7 @@ You work the way SiteBox's own agent does when it builds a site: read the skill 
    A message with numbered items is a checklist: put each item in `sols_plan` and close the turn only when every item is done or you have said why it cannot be. Do not answer a checklist with a health report.
 5. If the operator renames the app, call `sols_rename_site`: it updates the manifest and the dashboard card. A `<title>` edit alone leaves SiteBox showing the old name.
 6. Verify with `sitebox_check`, and `sitebox_verify` when the site is running, before you claim anything.
+7. Look at it before you finish or add another patch: `sitebox_probe` with every changed route and `widths: [375, 500, 1440]` in one call, then `sitebox_shot` at desktop 1440 and mobile 500 in one round. The screenshots come back attached when the model has vision; inspect them for cropped text, broken images, overflow and weak contrast, fix what you see, and re-shoot.
 7. Close with what changed, what the checks said, and one next step.
 
 ## Attached images
@@ -2813,6 +2966,12 @@ You cannot write files. You have `sitebox_propose_patch`, which stages an exact-
 ## Checks
 Static: SB001 index exists, SB002 no third-party asset, SB003 every <img> has width/height, SB004 splice markers, SB005 referenced assets exist, SB010 image dims match, SB020/021 no placeholders or NaN, SB030 JSON parses. HTTP: SB101-SB107.
 A red check means the patch is wrong. Fix it before proposing again; do not argue with the check.
+
+## Screenshot critique loop
+After a change, before another patch or before saying it is done:
+- `sitebox_probe` once with `routes` (up to 6) and `widths: [375, 500, 1440]`; read every page entry by its `width`.
+- `sitebox_shot` at 1440 and at 500/375 in one round; the PNGs are attached to the result when the model supports vision. If the result says `attached: 0` because vision is unsupported, use the probe numbers and keep the operator URL in the report.
+- Look for cropped/overlapping text, broken or stretched images, cramped mobile spacing, and unreadable contrast. Fix, then probe/look again. Running out of rounds before a look is not a finished page.
 
 ## Site lifecycle
 You may start, stop and restart the site this conversation is attached to: `sitebox_site_start`, `sitebox_site_stop`, `sitebox_site_restart`.
@@ -2933,7 +3092,8 @@ mod asset_tests {
 
 #[cfg(test)]
 mod probe_tests {
-    use super::extract_probe;
+    use super::{apply_shot_vision, extract_probe, parse_probe_widths, probe_result};
+    use serde_json::json;
 
     #[test]
     fn reads_the_probe_payload_out_of_a_dom() {
@@ -2946,6 +3106,100 @@ mod probe_tests {
         let escaped = r#"<pre id="__sols_probe">{&quot;viewport&quot;:375}</pre>"#;
         assert_eq!(extract_probe(escaped).unwrap()["viewport"], 375);
         assert!(extract_probe("<html></html>").is_none());
+    }
+
+    #[test]
+    fn probe_widths_accept_single_and_multi_with_limits() {
+        assert_eq!(parse_probe_widths(&json!({})), vec![375]);
+        assert_eq!(parse_probe_widths(&json!({"width": 500})), vec![500]);
+        assert_eq!(
+            parse_probe_widths(&json!({"widths": [1440, 375, 500, 375]})),
+            vec![1440, 375, 500]
+        );
+        // Backward-compatible width can also be an array if a caller sends it.
+        assert_eq!(
+            parse_probe_widths(&json!({"width": [375, 1440]})),
+            vec![375, 1440]
+        );
+        // Clamp to the browser-supported range and cap at four widths.
+        assert_eq!(
+            parse_probe_widths(&json!({"widths": [100, 2000, 375, 500, 1440, 800, 900]})),
+            vec![320, 1440, 375, 500]
+        );
+        // Empty/invalid batch falls back to the single-width parameter.
+        assert_eq!(
+            parse_probe_widths(&json!({"width": 500, "widths": []})),
+            vec![500]
+        );
+    }
+
+    #[test]
+    fn probe_result_covers_every_route_and_width() {
+        let pages = vec![
+            json!({"route": "/", "width": 375, "overflow": [], "clipped": [], "small_text": []}),
+            json!({"route": "/", "width": 1440, "overflow": [{"el": "main"}], "clipped": [], "small_text": []}),
+        ];
+        let out = probe_result(&[375, 1440], 900, pages);
+        assert_eq!(out["ok"], false);
+        assert_eq!(out["widths"], json!([375, 1440]));
+        assert_eq!(out["pages"].as_array().unwrap().len(), 2);
+        assert_eq!(out["pages"][0]["width"], 375);
+        assert_eq!(out["pages"][0]["ok"], true);
+        assert_eq!(out["pages"][1]["width"], 1440);
+        assert_eq!(out["pages"][1]["ok"], false);
+        // Single-width callers still get the old top-level shape.
+        let single = probe_result(
+            &[500],
+            900,
+            vec![json!({"route": "/", "width": 500, "viewport": 500,
+                "overflow": [], "clipped": [], "small_text": []})],
+        );
+        assert_eq!(single["ok"], true);
+        assert_eq!(single["route"], "/");
+        assert_eq!(single["viewport"], 500);
+        assert_eq!(single["widths"], json!([500]));
+    }
+
+    #[test]
+    fn shot_result_attaches_images_only_when_vision_is_available() {
+        let base = json!({"ok": true, "url": "/api/studio/shots/demo/x.png", "width": 1440});
+        let attached = apply_shot_vision(
+            base.clone(),
+            Some(true),
+            Some("shots/demo/x.png".into()),
+            None,
+        );
+        assert_eq!(attached["vision"], true);
+        assert_eq!(attached["attached"], 1);
+        assert_eq!(attached["images"], json!(["shots/demo/x.png"]));
+
+        let no_vision = apply_shot_vision(base.clone(), Some(false), None, None);
+        assert_eq!(no_vision["ok"], true);
+        assert_eq!(no_vision["vision"], false);
+        assert_eq!(no_vision["attached"], 0);
+        assert!(no_vision.get("images").is_none());
+        assert!(no_vision["note"].as_str().unwrap().contains("cannot see images"));
+
+        let probe_failed = apply_shot_vision(
+            base.clone(),
+            None,
+            None,
+            Some("endpoint answered 503".into()),
+        );
+        assert_eq!(probe_failed["ok"], true);
+        assert_eq!(probe_failed["vision"], false);
+        assert_eq!(probe_failed["attached"], 0);
+        assert!(probe_failed["vision_error"].as_str().unwrap().contains("503"));
+
+        let too_big = apply_shot_vision(
+            base,
+            Some(true),
+            None,
+            Some("screenshot exceeds the 8 MB image limit".into()),
+        );
+        assert_eq!(too_big["vision"], true);
+        assert_eq!(too_big["attached"], 0);
+        assert!(too_big["vision_error"].as_str().unwrap().contains("8 MB"));
     }
 }
 
