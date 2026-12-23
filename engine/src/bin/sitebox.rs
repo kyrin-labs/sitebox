@@ -117,8 +117,13 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Registry ↔ folders ↔ manifests ↔ ports.
+    /// Registry ↔ folders ↔ manifests ↔ ports, plus per-site health issues.
     Doctor,
+    /// Per-site health, crash/restart reasons and doctor issues.
+    Health {
+        /// Site id (omit for all sites)
+        id: Option<String>,
+    },
     /// Scaffold and register a new static site.
     New {
         id: String,
@@ -328,6 +333,32 @@ async fn run(cli: Cli, root: PathBuf) -> Result<i32> {
                 2
             })
         }
+        Cmd::Health { id } => {
+            let v = call(CoreOp::Health, json!({ "id": id })).await?;
+            let unhealthy = if v.get("sites").is_some() {
+                v["sites"]
+                    .as_array()
+                    .map(|sites| sites.iter().any(|s| s["healthy"] == json!(false)))
+                    .unwrap_or(false)
+            } else {
+                v["healthy"] == json!(false)
+            };
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else if let Some(sites) = v["sites"].as_array() {
+                for h in sites {
+                    print_health(h);
+                }
+                println!(
+                    "\n{} site(s) under {}",
+                    v["count"],
+                    v.get("root").and_then(|r| r.as_str()).unwrap_or("")
+                );
+            } else {
+                print_health(&v);
+            }
+            Ok(if unhealthy { 2 } else { 0 })
+        }
         Cmd::New {
             id,
             name,
@@ -432,20 +463,71 @@ fn print_sites(v: &Value, json_out: bool) -> Result<()> {
             continue;
         }
         println!(
-            "{:<18} {:<22} :{:<5} {:<7} {}",
+            "{:<18} {:<22} :{:<5} {:<7} {:<9} {}",
             s["id"].as_str().unwrap_or("?"),
             s["name"].as_str().unwrap_or(""),
             s["port"],
             s["serve"].as_str().unwrap_or(""),
+            s["state"].as_str().unwrap_or(""),
             if s["public_exists"].as_bool().unwrap_or(false) {
                 ""
             } else {
                 "PUBLIC MISSING"
             }
         );
+        if let Some(issues) = s["issues"].as_array() {
+            for issue in issues {
+                println!(
+                    "    {}: {}",
+                    issue["code"].as_str().unwrap_or("issue"),
+                    issue["message"].as_str().unwrap_or("")
+                );
+            }
+        }
     }
     println!("\n{} site(s) under {}", v["count"], v.get("root").and_then(|r| r.as_str()).unwrap_or(""));
     Ok(())
+}
+
+fn print_health(h: &Value) {
+    let restarts = h["restart_count"].as_u64().unwrap_or(0);
+    let restarts = if restarts > 0 {
+        format!(" restarts={restarts}")
+    } else {
+        String::new()
+    };
+    println!(
+        "{:<18} {:<9} port={} {}healthy={}{}",
+        h["id"].as_str().unwrap_or("?"),
+        h["state"].as_str().unwrap_or(""),
+        h["port"],
+        if h["port_listening"].as_bool().unwrap_or(false) {
+            "listening "
+        } else {
+            "down "
+        },
+        h["healthy"].as_bool().unwrap_or(false),
+        restarts
+    );
+    if let Some(err) = h.get("last_error").filter(|v| !v.is_null()) {
+        println!(
+            "    last error ({}): {}",
+            err["source"].as_str().unwrap_or("error"),
+            err["message"].as_str().unwrap_or("")
+        );
+    }
+    if let Some(issues) = h["issues"].as_array() {
+        for issue in issues {
+            println!(
+                "    {}: {}",
+                issue["code"].as_str().unwrap_or("issue"),
+                issue["message"].as_str().unwrap_or("")
+            );
+            if let Some(hint) = issue["hint"].as_str() {
+                println!("        fix: {hint}");
+            }
+        }
+    }
 }
 
 fn cmd_logs(root: &Path, id: &str, lines: usize, json_out: bool) -> Result<i32> {

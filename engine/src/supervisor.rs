@@ -5,17 +5,23 @@
 //! their own `server.js` are spawned with a restart policy, and every line of
 //! their output is kept both in a 500-line ring and in `logs/<id>.jsonl` so a
 //! dashboard restart no longer loses the reason a site died.
+//!
+//! Lifecycle successes/failures are also written as structured events to
+//! `logs/<id>.events.jsonl`; `observability.rs` aggregates those with stderr,
+//! live port state and check results into one per-site health snapshot.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use crate::manifest::Manifest;
+use crate::observability::{self, HealthEvent};
 use crate::serve::{self, ServeState};
 use crate::util;
 
@@ -69,10 +75,14 @@ enum Kind {
     #[allow(dead_code)] // kept for legacy sites spawned as a bare child
     Child(tokio::process::Child),
     /// A node site: the process on a private port, the proxy on the public one.
-    Node(tokio::process::Child, JoinHandle<()>),
+    Node {
+        child: Arc<Mutex<tokio::process::Child>>,
+        proxy: JoinHandle<()>,
+    },
 }
 
 struct Running {
+    run_id: u64,
     kind: Kind,
 }
 
@@ -82,6 +92,7 @@ pub struct Supervisor {
     logs: Arc<Mutex<HashMap<String, VecDeque<LogLine>>>>,
     state_lock: Mutex<()>,
     client: reqwest::Client,
+    run_seq: AtomicU64,
 }
 
 impl Supervisor {
@@ -95,6 +106,7 @@ impl Supervisor {
                 .timeout(std::time::Duration::from_secs(3))
                 .build()
                 .unwrap_or_default(),
+            run_seq: AtomicU64::new(1),
         }
     }
 
@@ -132,27 +144,251 @@ impl Supervisor {
         }
     }
 
-    pub async fn is_running(&self, id: &str) -> bool {
-        {
-            let map = self.inner.lock().await;
-            map.get(id)
-                .map(|r| match &r.kind {
-                    Kind::Task(h) => !h.is_finished(),
-                    Kind::Child(c) => c.id().is_some(),
-                    Kind::Node(c, h) => c.id().is_some() && !h.is_finished(),
-                })
-                .unwrap_or(false)
+    fn next_run_id(&self) -> u64 {
+        self.run_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn kind_running(kind: &Kind) -> bool {
+        match kind {
+            Kind::Task(h) => !h.is_finished(),
+            Kind::Child(c) => c.id().is_some(),
+            // child exit and proxy exit are reaped before this check
+            Kind::Node { proxy, .. } => !proxy.is_finished(),
         }
     }
 
+    /// Detect processes the OS already ended, record the reason once, and
+    /// remove them from the live map. Called before any status read so a dead
+    /// child is reported as crashed instead of "running".
+    async fn reap(&self, id: &str) {
+        enum Check {
+            None,
+            TaskFinished(u64),
+            ChildExited(u64, Option<std::process::ExitStatus>),
+            NodeCheck {
+                run_id: u64,
+                child: Arc<Mutex<tokio::process::Child>>,
+                proxy_finished: bool,
+            },
+        }
+
+        let check = {
+            let mut map = self.inner.lock().await;
+            match map.get_mut(id) {
+                None => Check::None,
+                Some(r) => match &mut r.kind {
+                    Kind::Task(h) => {
+                        if h.is_finished() {
+                            Check::TaskFinished(r.run_id)
+                        } else {
+                            Check::None
+                        }
+                    }
+                    Kind::Child(c) => match c.try_wait() {
+                        Ok(Some(st)) => Check::ChildExited(r.run_id, Some(st)),
+                        Err(_) => Check::ChildExited(r.run_id, None),
+                        Ok(None) => Check::None,
+                    },
+                    Kind::Node { child, proxy } => Check::NodeCheck {
+                        run_id: r.run_id,
+                        child: child.clone(),
+                        proxy_finished: proxy.is_finished(),
+                    },
+                },
+            }
+        };
+
+        match check {
+            Check::None => {}
+            Check::TaskFinished(run_id) => {
+                let removed = {
+                    let mut map = self.inner.lock().await;
+                    if map.get(id).map(|r| r.run_id) == Some(run_id) {
+                        map.remove(id)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(r) = removed {
+                    if let Kind::Task(h) = r.kind {
+                        h.abort();
+                        let _ = h.await;
+                    }
+                    let events = observability::load_events(&self.root, id);
+                    let already = events
+                        .last()
+                        .map(|e| matches!(e.kind.as_str(), "serve_failed" | "crash"))
+                        .unwrap_or(false);
+                    if !already {
+                        let msg = "listener exited unexpectedly".to_string();
+                        self.append_log(id, "sys", &msg).await;
+                        observability::record_event(
+                            &self.root,
+                            id,
+                            &HealthEvent {
+                                t: util::now_iso(),
+                                kind: "crash".into(),
+                                message: Some(msg),
+                                hint: Some(format!("read `sitebox logs {id}`")),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+            }
+            Check::ChildExited(run_id, status) => {
+                let removed = {
+                    let mut map = self.inner.lock().await;
+                    if map.get(id).map(|r| r.run_id) == Some(run_id) {
+                        map.remove(id)
+                    } else {
+                        None
+                    }
+                };
+                if removed.is_some() {
+                    let (code, signal) = status
+                        .as_ref()
+                        .map(exit_parts)
+                        .unwrap_or((None, None));
+                    let label = exit_text(code, signal);
+                    self.append_log(
+                        id,
+                        "sys",
+                        &format!("child process exited unexpectedly ({label})"),
+                    )
+                    .await;
+                    observability::record_event(
+                        &self.root,
+                        id,
+                        &HealthEvent {
+                            t: util::now_iso(),
+                            kind: "crash".into(),
+                            message: Some("child process exited unexpectedly".into()),
+                            exit_code: code,
+                            signal,
+                            hint: Some(format!("read `sitebox logs {id}`")),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            Check::NodeCheck {
+                run_id,
+                child,
+                proxy_finished,
+            } => {
+                let status = {
+                    let mut c = child.lock().await;
+                    match c.try_wait() {
+                        Ok(Some(st)) => Some(st),
+                        _ => None,
+                    }
+                };
+                if status.is_none() && !proxy_finished {
+                    return;
+                }
+                let removed = {
+                    let mut map = self.inner.lock().await;
+                    if map.get(id).map(|r| r.run_id) == Some(run_id) {
+                        map.remove(id)
+                    } else {
+                        None
+                    }
+                };
+                let Some(r) = removed else {
+                    return;
+                };
+                let child_handle = match r.kind {
+                    Kind::Node { child, proxy } => {
+                        proxy.abort();
+                        let _ = proxy.await;
+                        child
+                    }
+                    _ => return,
+                };
+                if let Some(st) = status {
+                    let (code, signal) = exit_parts(&st);
+                    let reason = "node process exited unexpectedly".to_string();
+                    let label = exit_text(code, signal);
+                    self.append_log(id, "sys", &format!("{reason} ({label})"))
+                        .await;
+                    let tail = self.logs(id, 20).await;
+                    let hint = Some(crash_hint(&tail));
+                    observability::record_event(
+                        &self.root,
+                        id,
+                        &HealthEvent {
+                            t: util::now_iso(),
+                            kind: "crash".into(),
+                            message: Some(reason),
+                            exit_code: code,
+                            signal,
+                            hint,
+                            ..Default::default()
+                        },
+                    );
+                } else {
+                    // The public proxy died while node still runs; stop node
+                    // so it cannot leak behind a dead port.
+                    {
+                        let mut c = child_handle.lock().await;
+                        if let Some(pid) = c.id() {
+                            unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+                        }
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_millis(1500);
+                        loop {
+                            match c.try_wait() {
+                                Ok(Some(_)) => break,
+                                _ if std::time::Instant::now() >= deadline => {
+                                    let _ = c.start_kill();
+                                    break;
+                                }
+                                _ => {
+                                    tokio::time::sleep(std::time::Duration::from_millis(80)).await
+                                }
+                            }
+                        }
+                    }
+                    let events = observability::load_events(&self.root, id);
+                    let already = events
+                        .last()
+                        .map(|e| matches!(e.kind.as_str(), "proxy_exited" | "crash"))
+                        .unwrap_or(false);
+                    if !already {
+                        let msg = "public proxy exited unexpectedly".to_string();
+                        self.append_log(id, "sys", &msg).await;
+                        observability::record_event(
+                            &self.root,
+                            id,
+                            &HealthEvent {
+                                t: util::now_iso(),
+                                kind: "crash".into(),
+                                message: Some(msg),
+                                hint: Some(format!("read `sitebox logs {id}`")),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn is_running(&self, id: &str) -> bool {
+        self.reap(id).await;
+        let map = self.inner.lock().await;
+        map.get(id).map(|r| Self::kind_running(&r.kind)).unwrap_or(false)
+    }
+
     pub async fn running_ids(&self) -> Vec<String> {
+        let ids: Vec<String> = self.inner.lock().await.keys().cloned().collect();
+        for id in &ids {
+            self.reap(id).await;
+        }
         let map = self.inner.lock().await;
         map.iter()
-            .filter(|(_, r)| match &r.kind {
-                Kind::Task(h) => !h.is_finished(),
-                Kind::Child(c) => c.id().is_some(),
-                Kind::Node(c, h) => c.id().is_some() && !h.is_finished(),
-            })
+            .filter(|(_, r)| Self::kind_running(&r.kind))
             .map(|(k, _)| k.clone())
             .collect()
     }
@@ -163,26 +399,7 @@ impl Supervisor {
             stream: stream.into(),
             text: text.into(),
         };
-        {
-            let mut logs = self.logs.lock().await;
-            let ring = logs.entry(id.to_string()).or_default();
-            ring.push_back(line.clone());
-            while ring.len() > LOG_LIMIT {
-                ring.pop_front();
-            }
-        }
-        let dir = self.root.join("logs");
-        let _ = std::fs::create_dir_all(&dir);
-        if let Ok(body) = serde_json::to_string(&line) {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(dir.join(format!("{id}.jsonl")))
-            {
-                let _ = writeln!(f, "{body}");
-            }
-        }
+        push_log_line(&self.root, &self.logs, id, line).await;
     }
 
     pub async fn logs(&self, id: &str, limit: usize) -> Vec<LogLine> {
@@ -201,6 +418,56 @@ impl Supervisor {
         let _ = std::fs::remove_file(self.root.join("logs").join(format!("{id}.jsonl")));
     }
 
+    async fn fail_start(
+        &self,
+        id: &str,
+        port: u16,
+        pid: Option<u32>,
+        message: String,
+        hint: Option<String>,
+        logs: Vec<LogLine>,
+    ) -> StartResult {
+        self.append_log(id, "sys", &format!("start failed: {message}"))
+            .await;
+        observability::record_event(
+            &self.root,
+            id,
+            &HealthEvent {
+                t: util::now_iso(),
+                kind: "start_failed".into(),
+                message: Some(message.clone()),
+                hint: hint.clone(),
+                port: Some(port),
+                pid,
+                ..Default::default()
+            },
+        );
+        StartResult {
+            ok: false,
+            message,
+            pid,
+            port,
+            verified: false,
+            hint,
+            logs,
+        }
+    }
+
+    async fn mark_started(&self, id: &str, port: u16, serve: &str, pid: Option<u32>) {
+        observability::record_event(
+            &self.root,
+            id,
+            &HealthEvent {
+                t: util::now_iso(),
+                kind: "started".into(),
+                port: Some(port),
+                serve: Some(serve.into()),
+                pid,
+                ..Default::default()
+            },
+        );
+    }
+
     pub async fn start(&self, m: &Manifest) -> Result<StartResult> {
         let id = &m.site.id;
         if self.is_running(id).await {
@@ -215,28 +482,46 @@ impl Supervisor {
                 logs: vec![],
             });
         }
+        observability::record_event(
+            &self.root,
+            id,
+            &HealthEvent {
+                t: util::now_iso(),
+                kind: "start".into(),
+                port: Some(m.site.port),
+                serve: Some(m.site.serve.clone()),
+                ..Default::default()
+            },
+        );
         let site_dir = m.site_dir(&self.root);
         if !site_dir.is_dir() {
-            return Ok(StartResult {
-                ok: false,
-                message: format!("site folder missing: {}", site_dir.display()),
-                port: m.site.port,
-                verified: false,
-                hint: Some("fix site.path in sitebox.toml".into()),
-                pid: None,
-                logs: vec![],
-            });
+            let msg = format!("site folder missing: {}", site_dir.display());
+            return Ok(self
+                .fail_start(
+                    id,
+                    m.site.port,
+                    None,
+                    msg,
+                    Some("fix site.path in sitebox.toml".into()),
+                    vec![],
+                )
+                .await);
         }
         if util::port_bound(m.site.port) {
-            return Ok(StartResult {
-                ok: false,
-                message: format!("port {} is already in use before starting", m.site.port),
-                port: m.site.port,
-                verified: false,
-                hint: Some("stop the stale process or change the port".into()),
-                pid: None,
-                logs: vec![],
-            });
+            let msg = format!(
+                "port {} is already in use before starting",
+                m.site.port
+            );
+            return Ok(self
+                .fail_start(
+                    id,
+                    m.site.port,
+                    None,
+                    msg,
+                    Some("stop the stale process or change the port".into()),
+                    vec![],
+                )
+                .await);
         }
 
         self.append_log(
@@ -250,15 +535,17 @@ impl Supervisor {
             "static" | "proxy" => {
                 let public = m.public_dir(&self.root);
                 if !public.is_dir() {
-                    return Ok(StartResult {
-                        ok: false,
-                        message: format!("public dir missing: {}", public.display()),
-                        port: m.site.port,
-                        verified: false,
-                        hint: Some("create the public folder or fix public_dir".into()),
-                        pid: None,
-                        logs: vec![],
-                    });
+                    let msg = format!("public dir missing: {}", public.display());
+                    return Ok(self
+                        .fail_start(
+                            id,
+                            m.site.port,
+                            None,
+                            msg,
+                            Some("create the public folder or fix public_dir".into()),
+                            vec![],
+                        )
+                        .await);
                 }
                 let state = ServeState {
                     root: public,
@@ -272,28 +559,40 @@ impl Supervisor {
                     sols: serve::sols_config(),
                 };
                 let port = m.site.port;
-                let sup_logs = (self.logs.clone(), self.root.clone());
+                let sup_logs = self.logs.clone();
+                let sup_root = self.root.clone();
                 let sid = id.clone();
                 let handle = tokio::spawn(async move {
                     if let Err(e) = serve::serve(port, state).await {
-                        let line = LogLine {
-                            t: util::now_iso(),
-                            stream: "err".into(),
-                            text: format!("serve failed: {e}"),
-                        };
-                        let (logs, root) = sup_logs;
-                        let mut l = logs.lock().await;
-                        l.entry(sid.clone()).or_default().push_back(line);
-                        let _ = std::fs::create_dir_all(root.join("logs"));
-                        let _ = std::fs::write(
-                            root.join("logs").join(format!("{sid}.jsonl")),
-                            format!("{{\"stream\":\"err\",\"text\":\"{e}\"}}\n"),
+                        let msg = format!("serve failed: {e:#}");
+                        push_log_line(
+                            &sup_root,
+                            &sup_logs,
+                            &sid,
+                            LogLine {
+                                t: util::now_iso(),
+                                stream: "err".into(),
+                                text: msg.clone(),
+                            },
+                        )
+                        .await;
+                        observability::record_event(
+                            &sup_root,
+                            &sid,
+                            &HealthEvent {
+                                t: util::now_iso(),
+                                kind: "serve_failed".into(),
+                                message: Some(msg),
+                                port: Some(port),
+                                ..Default::default()
+                            },
                         );
                     }
                 });
                 self.inner.lock().await.insert(
                     id.clone(),
                     Running {
+                        run_id: self.next_run_id(),
                         kind: Kind::Task(handle),
                     },
                 );
@@ -301,10 +600,13 @@ impl Supervisor {
                 match self.wait_ready(m.site.port, 4_000).await {
                     Ok(()) => {
                         self.remember_running(id).await;
+                        let pid = Some(std::process::id());
+                        self.mark_started(id, m.site.port, &m.site.serve, pid)
+                            .await;
                         Ok(StartResult {
                             ok: true,
                             message: "started and verified".into(),
-                            pid: Some(std::process::id()),
+                            pid,
                             port: m.site.port,
                             verified: true,
                             hint: None,
@@ -312,31 +614,36 @@ impl Supervisor {
                         })
                     }
                     Err(e) => {
-                        let _ = self.stop(id).await;
-                        Ok(StartResult {
-                            ok: false,
-                            message: format!("listener never came up: {e}"),
-                            port: m.site.port,
-                            verified: false,
-                            hint: Some("check logs".into()),
-                            pid: None,
-                            logs: self.logs(id, 20).await,
-                        })
+                        let msg = format!("listener never came up: {e}");
+                        let _ = self.stop_impl(id, false).await;
+                        let tail = self.logs(id, 20).await;
+                        Ok(self
+                            .fail_start(
+                                id,
+                                m.site.port,
+                                None,
+                                msg,
+                                Some("check logs".into()),
+                                tail,
+                            )
+                            .await)
                     }
                 }
             }
             "node" => {
                 let server = site_dir.join("server.js");
                 if !server.is_file() {
-                    return Ok(StartResult {
-                        ok: false,
-                        message: format!("server.js not found at {}", server.display()),
-                        port: m.site.port,
-                        verified: false,
-                        hint: Some("site is declared serve=node but has no server.js".into()),
-                        pid: None,
-                        logs: vec![],
-                    });
+                    let msg = format!("server.js not found at {}", server.display());
+                    return Ok(self
+                        .fail_start(
+                            id,
+                            m.site.port,
+                            None,
+                            msg,
+                            Some("site is declared serve=node but has no server.js".into()),
+                            vec![],
+                        )
+                        .await);
                 }
                 // Node listens on a private port; the public port belongs to
                 // the proxy, which is the only place the launcher can be added.
@@ -366,7 +673,25 @@ impl Supervisor {
                 }
                 cmd.stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped());
-                let mut child = cmd.spawn().context("spawn node")?;
+                let mut child = match cmd.spawn() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let msg = format!("spawn node failed: {e:#}");
+                        return Ok(self
+                            .fail_start(
+                                id,
+                                m.site.port,
+                                None,
+                                msg,
+                                Some(
+                                    "ensure `node` is installed and server.js is runnable"
+                                        .into(),
+                                ),
+                                vec![],
+                            )
+                            .await);
+                    }
+                };
                 let pid = child.id();
                 if let Some(out) = child.stdout.take() {
                     self.pump(id, "out", out).await;
@@ -374,7 +699,10 @@ impl Supervisor {
                 if let Some(err) = child.stderr.take() {
                     self.pump(id, "err", err).await;
                 }
+                let child = Arc::new(Mutex::new(child));
                 let proxy_id = id.clone();
+                let proxy_root = self.root.clone();
+                let proxy_logs = self.logs.clone();
                 let public_port = m.site.port;
                 let proxy = tokio::spawn(async move {
                     let upstream = format!("http://127.0.0.1:{internal}");
@@ -386,25 +714,53 @@ impl Supervisor {
                     )
                     .await
                     {
-                        eprintln!("{proxy_id} proxy stopped: {e:#}");
+                        let msg = format!("public proxy failed: {e:#}");
+                        push_log_line(
+                            &proxy_root,
+                            &proxy_logs,
+                            &proxy_id,
+                            LogLine {
+                                t: util::now_iso(),
+                                stream: "err".into(),
+                                text: msg.clone(),
+                            },
+                        )
+                        .await;
+                        observability::record_event(
+                            &proxy_root,
+                            &proxy_id,
+                            &HealthEvent {
+                                t: util::now_iso(),
+                                kind: "proxy_exited".into(),
+                                message: Some(msg),
+                                port: Some(public_port),
+                                ..Default::default()
+                            },
+                        );
                     }
                 });
                 self.inner.lock().await.insert(
                     id.clone(),
                     Running {
-                        kind: Kind::Node(child, proxy),
+                        run_id: self.next_run_id(),
+                        kind: Kind::Node {
+                            child: child.clone(),
+                            proxy,
+                        },
                     },
                 );
                 // The public port is bound by our proxy, so waiting only on it
                 // would report success even when the node child never listened.
                 // Require the private listener first, then the public proxy.
-                let ready = match self.wait_ready(internal, 6_000).await {
-                    Ok(()) => self.wait_ready(m.site.port, 1_000).await,
+                let ready = match self.wait_ready_node(&child, internal, 6_000).await {
+                    Ok(()) => self.wait_ready_node(&child, m.site.port, 1_000).await,
                     Err(e) => Err(e),
                 };
                 match ready {
                     Ok(()) => {
                         self.remember_running(id).await;
+                        self.mark_started(id, m.site.port, &m.site.serve, pid)
+                            .await;
                         Ok(StartResult {
                             ok: true,
                             message: "started and verified".into(),
@@ -415,22 +771,45 @@ impl Supervisor {
                             logs: vec![],
                         })
                     }
-                    Err(e) => {
+                    Err(WaitFailure::Exited { code, signal }) => {
+                        let _ = self.stop_impl(id, false).await;
                         let tail = self.logs(id, 20).await;
-                        let _ = self.stop(id).await;
-                        Ok(StartResult {
-                            ok: false,
-                            message: format!("process did not listen: {e}"),
-                            port: m.site.port,
-                            verified: false,
-                            hint: Some(crash_hint(&tail)),
-                            pid,
-                            logs: tail,
-                        })
+                        let msg = format!(
+                            "process exited before it started listening ({})",
+                            exit_text(code, signal)
+                        );
+                        let hint = Some(crash_hint(&tail));
+                        Ok(self
+                            .fail_start(id, m.site.port, pid, msg, hint, tail)
+                            .await)
+                    }
+                    Err(WaitFailure::Timeout { ms }) => {
+                        let _ = self.stop_impl(id, false).await;
+                        let tail = self.logs(id, 20).await;
+                        let msg = format!("process did not listen: timed out after {ms}ms");
+                        let hint = Some(crash_hint(&tail));
+                        Ok(self
+                            .fail_start(id, m.site.port, pid, msg, hint, tail)
+                            .await)
                     }
                 }
             }
-            other => bail!("unknown serve mode `{other}`"),
+            other => {
+                let msg = format!("unknown serve mode `{other}`");
+                self.append_log(id, "sys", &format!("start failed: {msg}")).await;
+                observability::record_event(
+                    &self.root,
+                    id,
+                    &HealthEvent {
+                        t: util::now_iso(),
+                        kind: "start_failed".into(),
+                        message: Some(msg.clone()),
+                        port: Some(m.site.port),
+                        ..Default::default()
+                    },
+                );
+                bail!("{msg}")
+            }
         }
     }
 
@@ -450,26 +829,7 @@ impl Supervisor {
                     stream: stream.clone(),
                     text: line,
                 };
-                {
-                    let mut m = logs.lock().await;
-                    let ring = m.entry(id.clone()).or_default();
-                    ring.push_back(l.clone());
-                    while ring.len() > LOG_LIMIT {
-                        ring.pop_front();
-                    }
-                }
-                let dir = root.join("logs");
-                let _ = std::fs::create_dir_all(&dir);
-                if let Ok(body) = serde_json::to_string(&l) {
-                    use std::io::Write;
-                    if let Ok(mut f) = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(dir.join(format!("{id}.jsonl")))
-                    {
-                        let _ = writeln!(f, "{body}");
-                    }
-                }
+                push_log_line(&root, &logs, &id, l).await;
             }
         });
     }
@@ -488,61 +848,111 @@ impl Supervisor {
         bail!("timed out after {timeout_ms}ms")
     }
 
-    pub async fn stop(&self, id: &str) -> Result<()> {
-        self.forget_running(id).await;
+    async fn wait_ready_node(
+        &self,
+        child: &Arc<Mutex<tokio::process::Child>>,
+        port: u16,
+        timeout_ms: u64,
+    ) -> std::result::Result<(), WaitFailure> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        while std::time::Instant::now() < deadline {
+            {
+                let mut c = child.lock().await;
+                if let Ok(Some(st)) = c.try_wait() {
+                    let (code, signal) = exit_parts(&st);
+                    return Err(WaitFailure::Exited { code, signal });
+                }
+            }
+            if util::port_bound(port) {
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                if util::port_bound(port) {
+                    return Ok(());
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        }
+        Err(WaitFailure::Timeout { ms: timeout_ms })
+    }
+
+    async fn stop_impl(&self, id: &str, operator: bool) -> Result<bool> {
+        if operator {
+            self.forget_running(id).await;
+        }
         let running = self.inner.lock().await.remove(id);
-        match running {
-            None => Ok(()),
-            Some(r) => {
-                match r.kind {
-                    Kind::Task(h) => {
-                        h.abort();
-                        let _ = h.await;
-                        self.append_log(id, "sys", "stopped (static listener)")
-                            .await;
-                    }
-                    Kind::Node(mut c, h) => {
-                        h.abort();
-                        let _ = h.await;
-                        if let Some(pid) = c.id() {
-                            unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+        let Some(r) = running else {
+            return Ok(false);
+        };
+        match r.kind {
+            Kind::Task(h) => {
+                h.abort();
+                let _ = h.await;
+                if operator {
+                    self.append_log(id, "sys", "stopped (static listener)")
+                        .await;
+                }
+            }
+            Kind::Node { child, proxy } => {
+                proxy.abort();
+                let _ = proxy.await;
+                let mut c = child.lock().await;
+                if let Some(pid) = c.id() {
+                    unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+                }
+                let deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(2500);
+                loop {
+                    match c.try_wait() {
+                        Ok(Some(_)) => break,
+                        _ if std::time::Instant::now() >= deadline => {
+                            let _ = c.start_kill();
+                            break;
                         }
-                        let deadline =
-                            std::time::Instant::now() + std::time::Duration::from_millis(2500);
-                        loop {
-                            match c.try_wait() {
-                                Ok(Some(_)) => break,
-                                _ if std::time::Instant::now() >= deadline => {
-                                    let _ = c.start_kill();
-                                    break;
-                                }
-                                _ => tokio::time::sleep(std::time::Duration::from_millis(80)).await,
-                            }
-                        }
-                        self.append_log(id, "sys", "stopped (node + proxy)").await;
-                    }
-                    Kind::Child(mut c) => {
-                        if let Some(pid) = c.id() {
-                            unsafe { libc::kill(pid as i32, libc::SIGTERM) };
-                        }
-                        let deadline =
-                            std::time::Instant::now() + std::time::Duration::from_millis(2500);
-                        loop {
-                            match c.try_wait() {
-                                Ok(Some(_)) => break,
-                                _ if std::time::Instant::now() >= deadline => {
-                                    let _ = c.start_kill();
-                                    break;
-                                }
-                                _ => tokio::time::sleep(std::time::Duration::from_millis(80)).await,
-                            }
-                        }
-                        self.append_log(id, "sys", "stopped").await;
+                        _ => tokio::time::sleep(std::time::Duration::from_millis(80)).await,
                     }
                 }
-                Ok(())
+                drop(c);
+                if operator {
+                    self.append_log(id, "sys", "stopped (node + proxy)").await;
+                }
+            }
+            Kind::Child(mut c) => {
+                if let Some(pid) = c.id() {
+                    unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+                }
+                let deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(2500);
+                loop {
+                    match c.try_wait() {
+                        Ok(Some(_)) => break,
+                        _ if std::time::Instant::now() >= deadline => {
+                            let _ = c.start_kill();
+                            break;
+                        }
+                        _ => tokio::time::sleep(std::time::Duration::from_millis(80)).await,
+                    }
+                }
+                if operator {
+                    self.append_log(id, "sys", "stopped").await;
+                }
             }
         }
+        if operator {
+            observability::record_event(
+                &self.root,
+                id,
+                &HealthEvent {
+                    t: util::now_iso(),
+                    kind: "stop".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        Ok(true)
+    }
+
+    pub async fn stop(&self, id: &str) -> Result<()> {
+        self.stop_impl(id, true).await?;
+        Ok(())
     }
 
     /// Bring back the persisted running set, idempotently. Called once when
@@ -597,6 +1007,17 @@ impl Supervisor {
     }
 
     pub async fn restart(&self, m: &Manifest) -> Result<StartResult> {
+        observability::record_event(
+            &self.root,
+            &m.site.id,
+            &HealthEvent {
+                t: util::now_iso(),
+                kind: "restart".into(),
+                port: Some(m.site.port),
+                serve: Some(m.site.serve.clone()),
+                ..Default::default()
+            },
+        );
         self.stop(&m.site.id).await?;
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         self.start(m).await
@@ -608,6 +1029,34 @@ impl Supervisor {
                 serde_json::json!({ "online": r.status().as_u16() < 500, "status": r.status().as_u16() })
             }
             Err(_) => serde_json::json!({ "online": false, "status": 0 }),
+        }
+    }
+}
+
+async fn push_log_line(
+    root: &Path,
+    logs: &Arc<Mutex<HashMap<String, VecDeque<LogLine>>>>,
+    id: &str,
+    line: LogLine,
+) {
+    {
+        let mut map = logs.lock().await;
+        let ring = map.entry(id.to_string()).or_default();
+        ring.push_back(line.clone());
+        while ring.len() > LOG_LIMIT {
+            ring.pop_front();
+        }
+    }
+    let dir = root.join("logs");
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(body) = serde_json::to_string(&line) {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(format!("{id}.jsonl")))
+        {
+            let _ = writeln!(f, "{body}");
         }
     }
 }
@@ -648,6 +1097,36 @@ fn save_running_state(root: &Path, state: &RunningState) -> Result<()> {
     std::fs::write(&tmp, serde_json::to_string_pretty(state)? + "\n")?;
     std::fs::rename(&tmp, &p)?;
     Ok(())
+}
+
+enum WaitFailure {
+    Exited {
+        code: Option<i32>,
+        signal: Option<i32>,
+    },
+    Timeout {
+        ms: u64,
+    },
+}
+
+fn exit_parts(status: &std::process::ExitStatus) -> (Option<i32>, Option<i32>) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        (status.code(), status.signal())
+    }
+    #[cfg(not(unix))]
+    {
+        (status.code(), None)
+    }
+}
+
+fn exit_text(code: Option<i32>, signal: Option<i32>) -> String {
+    match (code, signal) {
+        (Some(c), _) => format!("exit code {c}"),
+        (None, Some(s)) => format!("signal {s}"),
+        _ => "unknown exit".into(),
+    }
 }
 
 fn crash_hint(lines: &[LogLine]) -> String {

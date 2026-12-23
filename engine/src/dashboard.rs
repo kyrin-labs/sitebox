@@ -19,6 +19,7 @@ use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 
 use crate::manifest::Manifest;
+use crate::observability::{self, Issue};
 use crate::registry::{validate_id, Site, SiteConfig};
 use crate::studio::{self, StudioState};
 use crate::supervisor::Supervisor;
@@ -47,6 +48,7 @@ pub fn router(state: DashState) -> Router {
         .route("/api/sites/{id}", delete(remove))
         .route("/api/ports/check", get(port_check))
         .route("/api/doctor", get(doctor_route))
+        .route("/api/issues", get(issues_route))
         .route("/api/studio/status", get(studio_status))
         .route(
             "/api/studio/config",
@@ -174,17 +176,33 @@ async fn list_sites(State(st): State<DashState>) -> Response {
             .map(|m| !m.public_dir(&st.root).is_dir() && !dir.join("server.js").is_file())
             .unwrap_or_else(|| !dir.is_dir());
         let fav = detect_favicon(&public_dir);
+        let running = st.sup.is_running(&s.id).await;
+        let mut structural = Vec::new();
+        if stale {
+            structural.push(
+                Issue::error(
+                    "stale",
+                    format!("site files are missing ({})", s.path),
+                )
+                .site(&s.id)
+                .hint(Some("restore the folder, fix path, or delete the entry".into())),
+            );
+        }
+        let health = observability::evaluate(
+            &st.root, &s.id, s.port, running, None, structural,
+        );
         out.push(json!({
             "id": s.id, "name": s.name, "description": s.description,
             "icon": s.icon, "iconColor": s.icon_color, "port": s.port,
             "category": s.category, "url": s.url, "path": s.path, "created": s.created,
-            "_running": st.sup.is_running(&s.id).await,
+            "_running": running,
             "_stale": stale,
             "_logLines": st.sup.log_count(&s.id).await,
             "_manifest": manifest.is_some(),
             "_serve": manifest.as_ref().map(|m| m.site.serve.clone()),
             "_favicon": fav.as_ref().map(|_| format!("/api/sites/{}/icon", s.id)),
             "_faviconSource": fav.as_ref().map(|p| p.strip_prefix(&st.root).unwrap_or(p).to_string_lossy().to_string()),
+            "_health": health,
         }));
     }
     // Manifest-only sites (scaffolded directly, not registered yet) are still
@@ -199,19 +217,36 @@ async fn list_sites(State(st): State<DashState>) -> Response {
         }
         let public_dir = m.public_dir(&st.root);
         let fav = detect_favicon(&public_dir);
+        let running = st.sup.is_running(&m.site.id).await;
+        let stale = !public_dir.is_dir();
+        let mut structural = Vec::new();
+        if stale {
+            structural.push(
+                Issue::error(
+                    "stale",
+                    format!("site files are missing ({})", m.site.path),
+                )
+                .site(&m.site.id)
+                .hint(Some("restore the folder, fix path, or delete the entry".into())),
+            );
+        }
+        let health = observability::evaluate(
+            &st.root, &m.site.id, m.site.port, running, None, structural,
+        );
         out.push(json!({
             "id": m.site.id, "name": m.site.name, "description": m.site.description,
             "icon": m.site.icon, "iconColor": m.site.icon_color, "port": m.site.port,
             "category": m.site.category, "url": format!("http://localhost:{}", m.site.port),
             "path": m.site.path, "created": m.site.created,
-            "_running": st.sup.is_running(&m.site.id).await,
-            "_stale": !public_dir.is_dir(),
+            "_running": running,
+            "_stale": stale,
             "_logLines": st.sup.log_count(&m.site.id).await,
             "_manifest": true,
             "_unregistered": true,
             "_serve": m.site.serve,
             "_favicon": fav.as_ref().map(|_| format!("/api/sites/{}/icon", m.site.id)),
             "_faviconSource": fav.as_ref().map(|p| p.strip_prefix(&st.root).unwrap_or(p).to_string_lossy().to_string()),
+            "_health": health,
         }));
     }
     Json(Value::Array(out)).into_response()
@@ -460,31 +495,54 @@ async fn health(State(st): State<DashState>, Path(id): Path<String>) -> Response
         )
             .into_response();
     };
-    let (url, _port) = if let Some(site) = c.find(&id) {
-        (
-            if site.url.is_empty() {
-                format!("http://127.0.0.1:{}", site.port)
-            } else {
-                site.url.clone()
-            },
-            site.port,
-        )
+    let (url, port, stale) = if let Some(site) = c.find(&id) {
+        let url = if site.url.is_empty() {
+            format!("http://127.0.0.1:{}", site.port)
+        } else {
+            site.url.clone()
+        };
+        let dir = st.root.join(&site.path);
+        let manifest = manifest_for(&st.root, &id, &site.path);
+        let stale = manifest
+            .as_ref()
+            .map(|m| !m.public_dir(&st.root).is_dir() && !dir.join("server.js").is_file())
+            .unwrap_or_else(|| !dir.is_dir());
+        (url, site.port, stale)
     } else if let Some(m) = manifest_for(&st.root, &id, "") {
-        (format!("http://127.0.0.1:{}", m.site.port), m.site.port)
+        (
+            format!("http://127.0.0.1:{}", m.site.port),
+            m.site.port,
+            !m.public_dir(&st.root).is_dir(),
+        )
     } else {
         return (StatusCode::NOT_FOUND, Json(json!({"error":"not found"}))).into_response();
     };
-    match st
+    let running = st.sup.is_running(&id).await;
+    let mut structural = Vec::new();
+    if stale {
+        structural.push(
+            Issue::error("stale", "site files are missing")
+                .site(&id)
+                .hint(Some("restore the folder, fix path, or delete the entry".into())),
+        );
+    }
+    let aggregated = observability::evaluate(&st.root, &id, port, running, None, structural);
+    let (online, status) = match st
         .client
         .get(&url)
         .timeout(std::time::Duration::from_secs(3))
         .send()
         .await
     {
-        Ok(r) => Json(json!({"online": r.status().as_u16() < 500, "status": r.status().as_u16()}))
-            .into_response(),
-        Err(_) => Json(json!({"online": false, "status": 0})).into_response(),
+        Ok(r) => (r.status().as_u16() < 500, r.status().as_u16()),
+        Err(_) => (false, 0),
+    };
+    let mut out = serde_json::to_value(&aggregated).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("online".into(), json!(online));
+        obj.insert("status".into(), json!(status));
     }
+    Json(out).into_response()
 }
 
 async fn icon(State(st): State<DashState>, Path(id): Path<String>) -> Response {
@@ -620,6 +678,18 @@ async fn port_check(Query(q): Query<HashMap<String, String>>) -> Response {
 
 async fn doctor_route(State(st): State<DashState>) -> Response {
     Json(crate::mcp::doctor(&st.root, &st.sup).await).into_response()
+}
+
+async fn issues_route(State(st): State<DashState>) -> Response {
+    let doc = crate::mcp::doctor(&st.root, &st.sup).await;
+    let issues = doc.get("issues").cloned().unwrap_or_else(|| json!([]));
+    let count = issues.as_array().map(|a| a.len()).unwrap_or(0);
+    Json(json!({
+        "ok": doc.get("ok").and_then(|v| v.as_bool()).unwrap_or(false),
+        "count": count,
+        "issues": issues,
+    }))
+    .into_response()
 }
 
 fn detect_favicon(public: &FsPath) -> Option<PathBuf> {

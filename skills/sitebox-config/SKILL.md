@@ -153,6 +153,41 @@ Notes:
 - Ring buffer: last 500 lines per site, cleared on `DELETE …/logs`, kept after the process exits (so you can read why it died).
 - Interpret errors: the last `[err]` line is the cause; `EADDRINUSE` → port, `Cannot find module` → missing file, `SyntaxError` → code.
 
+## Observability — health, crashes, restarts and doctor issues
+
+`GET /api/sites` attaches a `_health` object to every site; `sitebox health [id]`
+prints the same snapshot (exit `2` when any returned site is unhealthy):
+
+```jsonc
+{
+  "state": "crashed",            // running | port_down | crashed | failed | stopped
+  "healthy": false,
+  "running": false,
+  "port": 4601, "port_listening": false,
+  "restart_count": 1, "last_restart_at": "2026-09-22T...",
+  "last_error": { "at": "...", "message": "...", "source": "crash|stderr|start" },
+  "crash": { "at": "...", "reason": "node process exited unexpectedly",
+             "exit_code": 1, "signal": null, "hint": "..." },
+  "last_check": { "at": "...", "ok": false, "kind": "static",
+                  "failed": ["SB003: 1 image tag(s) missing width or height"] },
+  "issues": [ { "code": "node_crashed", "severity": "error",
+                "site": "my-site", "message": "...", "hint": "..." } ]
+}
+```
+
+- Lifecycle events (`start`, `started`, `start_failed`, `stop`, `restart`,
+  `crash`, `serve_failed`, `proxy_exited`, `check`) persist in
+  `logs/<id>.events.jsonl`; `logs/<id>.jsonl` supplies the last stderr line.
+- `node_crashed` carries the child exit code/signal; `port_not_listening` means
+  the site is marked running but the port is closed; `port_occupied` means a
+  stopped site's port is still bound (usually an orphan from an old dashboard
+  run); `check_failed` carries the failed check ids and evidence.
+- `GET /api/doctor` returns structured `issues` plus a `sites` health array;
+  `GET /api/issues` is the flat issue list. `sitebox doctor` and the dashboard
+  Doctor panel surface the same data. Restarting a site increments
+  `restart_count`; `sitebox check`/`verify` record `last_check` for both CLI and
+  dashboard readers.
+
 ## Stop / restart
 
 ```bash
@@ -240,17 +275,19 @@ accepted by `POST /api/sites`.
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| `GET` | `/api/sites` | List sites with `_running`, `_stale`, `_logLines` |
+| `GET` | `/api/sites` | List sites with `_running`, `_stale`, `_logLines`, `_health` |
 | `POST` | `/api/sites` | Add or partially update a site (validated) |
 | `DELETE` | `/api/sites/:id` | Delete a site: stop, delete the folder, drop the entry (`?keep=1` = entry only) |
 | `POST` | `/api/sites/:id/start` | Start + verify port |
 | `POST` | `/api/sites/:id/stop` | Stop process |
 | `POST` | `/api/sites/:id/restart` | Stop + start |
-| `GET` | `/api/sites/:id/health` | HTTP reachability |
+| `GET` | `/api/sites/:id/health` | HTTP reachability plus aggregated health/state/issues |
 | `GET` | `/api/sites/:id/icon` | Auto-detected favicon (404 when none) |
 | `GET` | `/api/sites/:id/logs` | Captured output (`?lines=1..500`) |
 | `DELETE` | `/api/sites/:id/logs` | Clear captured output |
 | `GET` | `/api/ports/check` | Port availability (`?port=N`) |
+| `GET` | `/api/doctor` | Config drift, per-site health and structured issues |
+| `GET` | `/api/issues` | Flat current doctor/health issue list |
 
 ## Notes
 

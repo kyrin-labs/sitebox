@@ -68,14 +68,17 @@ upstream.
 - **Verified starts** — `ok:true` only when the port is actually listening
 - **Restore on restart** — the desired running set persists in `dashboard/data/running.json`; `siteboxd` reconciles it on startup before the API answers
 - **Persisted logs** — 500-line ring in memory plus `logs/<id>.jsonl` on disk
+- **Per-site observability** — `_health` aggregates crash/restart reasons, node
+  child exits, port down, last error and last check failure; `sitebox health`,
+  `sitebox doctor` and the dashboard Doctor panel surface the same issues
 - **Pipelines with fingerprints** — steps run in order; an unchanged step is
   skipped, a changed command or input re-runs it
 - **Images are encoded once** — downscale-only WebP; `dims.json` is written from
   the files that shipped, and nothing is cropped
 - **Deploy by mirroring** — copy, delete extraneous files, then compare sha256
 - **One tool registry** — the CLI defines the engine commands; MCP and Studio
-  tools are derived from the same table (`sitebox_list`, `check`, `verify`, `build`,
-  `up`, design/probe/shot, …)
+  tools are derived from the same table (`sitebox_list`, `health`, `check`, `verify`,
+  `build`, `up`, design/probe/shot, …)
 - **Sols, the editing agent** — a docked panel in the dashboard and on every
   engine-served page. It proposes anchored patches, stages them in a copy, runs
   the checks, applies with a snapshot and undoes. Bundled SiteBox skills,
@@ -252,19 +255,20 @@ screenshots; `?keep=1` keeps the folder and its conversations.
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| `GET` | `/api/sites` | List sites (`_running`, `_stale`, `_manifest`, `_serve`, `_logLines`, `_favicon`, `_faviconSource`, `_unregistered`) |
+| `GET` | `/api/sites` | List sites (`_running`, `_stale`, `_manifest`, `_serve`, `_logLines`, `_favicon`, `_faviconSource`, `_unregistered`, `_health`) |
 | `POST` | `/api/sites` | Add or update (validates id, name, unique port) |
 | `POST` | `/api/sites/reorder` | Persist card order |
 | `DELETE` | `/api/sites/:id` | Stop, delete the folder, remove the entry (`?keep=1` keeps files) |
 | `POST` | `/api/sites/:id/start` | Start and verify the port listens |
 | `POST` | `/api/sites/:id/stop` | Stop |
 | `POST` | `/api/sites/:id/restart` | Stop + start |
-| `GET` | `/api/sites/:id/health` | HTTP reachability |
+| `GET` | `/api/sites/:id/health` | HTTP reachability plus aggregated health (state, crash/restart reasons, last error, check, issues) |
 | `GET` | `/api/sites/:id/icon` | Auto-detected favicon (404 when none) |
 | `GET` | `/api/sites/:id/logs` | Ring + persisted output (`?lines=1..500`) |
 | `DELETE` | `/api/sites/:id/logs` | Clear |
 | `GET` | `/api/ports/check` | Port availability (`?port=4500`) |
-| `GET` | `/api/doctor` | Registry ↔ folders ↔ manifests ↔ ports |
+| `GET` | `/api/doctor` | Registry ↔ folders ↔ manifests ↔ ports, per-site health and structured `issues` |
+| `GET` | `/api/issues` | Flat list of current doctor/health issues (`ok`, `count`, `issues`) |
 
 ## Checks
 
