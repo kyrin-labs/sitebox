@@ -1,8 +1,8 @@
-//! The dashboard API — parity with `dashboard/server.js`, on the Rust engine.
+//! The dashboard API — the HTTP surface of the Rust engine.
 //!
-//! The UI is unchanged: it still talks to the same endpoints. What changed is
-//! who owns the behaviour: manifests, the shared server, the supervisor and the
-//! check catalog live in the engine, and this module is only HTTP glue.
+//! The UI talks to `/api/sites/*` and `/api/studio/*`. Manifests, the shared
+//! server, the supervisor and the check catalog live in the engine; this module
+//! is only HTTP glue, middleware and Studio route wiring.
 
 use anyhow::Result;
 use axum::extract::{Path, Query, Request, State};

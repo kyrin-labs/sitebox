@@ -88,7 +88,7 @@ export SOLS_FETCH_ALLOW=127.0.0.1:4610       # เปิด host ใน LAN ใ�
 export SOLS_WIDGET=0                          # ซ่อนปุ่มในหน้าเว็บ
 ```
 
-ที่อยู่โมเดล ชื่อโมเดล และ API key ตั้งใน Studio settings ของ panel คีย์ถูกเก็บแบบ write-only: API ตอบแค่ว่ามีคีย์ไหม ไม่เคยส่งค่ากลับ และไฟล์เป็นสิทธิ์ `0600`
+ที่อยู่โมเดล ชื่อโมเดล และ API key ตั้งใน Studio settings ของ panel หรือผ่าน `AI_BASE_URL`, `AI_MODEL`, `AI_API_KEY` (environment หรือ `.env` ซึ่งจะชนะไฟล์) คีย์ถูกเก็บแบบ write-only: API ตอบแค่ว่ามีคีย์ไหม ไม่เคยส่งค่ากลับ และ `settings.json` เป็นสิทธิ์ `0600`
 
 ### ทำอะไรได้
 
@@ -146,10 +146,13 @@ patch ทุกอันถูกทดลองในสำเนาแบบ h
 | `POST` | `/api/studio/threads/:id/mode` | สลับโหมด ask/all-in |
 | `GET` | `/api/studio/threads/:id/timings` | เวลาต่อรอบของบทสนทนา |
 | `GET` | `/api/studio/uploads/:thread/:file` | เสิร์ฟภาพที่แนบกลับให้แผง |
+| `GET` | `/api/studio/sites/:id/outline` | รายชื่อไฟล์และ outline ของหน้า (`?path=` เลือกไฟล์เดียว) |
+| `GET` | `/api/studio/sites/:id/history` | snapshot และ patch ล่าสุดของเว็บ |
+| `GET` | `/api/studio/shots/:site/:file` | เสิร์ฟ screenshot ที่บันทึกไว้ |
 | `POST` | `/api/studio/patches/:id/apply` | apply patch |
 | `POST` | `/api/studio/sites/:id/undo` | ย้อนกลับ snapshot ล่าสุด |
 
-ข้อมูลตอนรันอยู่ใน `dashboard/data/studio/` มี `threads/`, `patches/`, `snapshots/`, `shots/`, `stage/`, `uploads/` และไฟล์ `settings.json`, `vision.json`, `design.json`, `audit.jsonl`
+ข้อมูลตอนรันอยู่ใน `dashboard/data/studio/` มี `threads/` (รวม `timings.jsonl`), `patches/`, `snapshots/`, `shots/`, `stage/`, `uploads/` และไฟล์ `settings.json`, `vision.json`, `design.json`, `audit.jsonl`, `sid`
 
 ## เพิ่มเว็บ
 
@@ -203,7 +206,7 @@ curl -X DELETE "http://localhost:4445/api/sites/my-site?keep=1"   # เอาแ
 
 | Method | Endpoint | คำอธิบาย |
 |--------|----------|----------|
-| `GET` | `/api/sites` | รายการเว็บ (`_running`, `_stale`, `_manifest`, `_logLines`, `_favicon`) |
+| `GET` | `/api/sites` | รายการเว็บ (`_running`, `_stale`, `_manifest`, `_serve`, `_logLines`, `_favicon`, `_faviconSource`, `_unregistered`) |
 | `POST` | `/api/sites` | เพิ่มหรืออัปเดต (ตรวจ id, ชื่อ, พอร์ตไม่ซ้ำ) |
 | `POST` | `/api/sites/reorder` | บันทึกลำดับการ์ด |
 | `DELETE` | `/api/sites/:id` | หยุด ลบโฟลเดอร์ ลบ entry (`?keep=1` เก็บไฟล์) |
@@ -267,6 +270,7 @@ chmod +x .githooks/pre-commit
 | 4600-4699 | publishing |
 | 4700-4799 | widgets |
 | 4800-4899 | experimental และ auto-detect |
+| 4900-5899 | พอร์ตภายใน (loopback) ของเว็บ `serve = "node"` — ผู้ใช้เข้าผ่าน proxy ของเอนจินที่พอร์ตใน manifest |
 
 ## ไอคอน
 
@@ -276,7 +280,8 @@ chmod +x .githooks/pre-commit
 
 ```bash
 cd engine
-cargo test                 # 41 unit tests ไม่ต้องใช้เน็ตหรือโมเดล
+cargo test                 # 56 unit tests ไม่ต้องใช้เน็ตหรือโมเดล
+grep -rE '#\[(tokio::)?test\]' src | wc -l   # นับจำนวนปัจจุบัน (56 = 54 #[test] + 2 #[tokio::test])
 python3 ../scripts/studio-e2e.py   # 90 checks กับโมเดลจำลองที่พอร์ต 4811
 sitebox self-test          # negative control: ทุก check ต้องล้มบน fixture ที่พัง
 ```
@@ -296,5 +301,5 @@ sitebox self-test          # negative control: ทุก check ต้องล�
 ผลที่ตามมา:
 
 - ใครอยู่ใน LAN เดียวกันทำได้เท่าที่คุณทำได้ วางเครือข่ายให้เหมาะ
-- เว็บ `serve = "node"` ผูก `127.0.0.1` แล้วออกผ่าน proxy ของเอนจิน ส่วน `static` กับ `proxy` ผูก `0.0.0.0` ตามพอร์ตใน manifest
+- เว็บ `serve = "node"` ผูก `127.0.0.1` ที่พอร์ตภายในช่วง 4900-5899 แล้วออกผ่าน proxy ของเอนจินที่พอร์ตใน manifest ส่วน `static` กับ `proxy` ผูก `0.0.0.0` ตามพอร์ตใน manifest
 - request body จำกัด 4 MB ยกเว้น `/api/studio/chat` ที่ 48 MB เพื่อให้ภาพ 8 MB สี่ภาพใส่ base64 ได้ ถ้าไม่มีเพดาน POST ก้อนเดียวก็น็อกแดชบอร์ดและทุกเว็บได้

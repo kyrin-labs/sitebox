@@ -43,9 +43,12 @@
 - Directory names: `kebab-case` (validated by the engine).
 - Each site is self-contained; no shared dependencies between sites.
 - Prefer vanilla HTML/CSS/JS — no build step.
-- The port lives in `sitebox.toml`; the engine passes `PORT` to `serve="node"`
-  children. Never hardcode a second port.
-- Ports must be unique and inside the range table in `README.md`.
+- The manifest port lives in `sitebox.toml` and is the public port the engine
+  binds. For `serve = "node"` the engine puts its own reverse proxy on that
+  public port and runs `server.js` on a private loopback port from 4900–5899,
+  passed as `PORT` (with `HOST=127.0.0.1`). Never hardcode a port in `server.js`.
+- Ports must be unique and inside the range table in `README.md`; 4900–5899 is
+  reserved for internal node listeners.
 
 ## Personal sites never enter git
 
@@ -73,6 +76,7 @@ The Rust engine lives in `engine/`:
 - `engine/src/checks.rs` — the check catalog and negative controls
 - `engine/src/manifest.rs` — `sitebox.toml` and its JSON Schema
 - `engine/src/dashboard.rs` — the API the UI talks to
+- `engine/src/studio/` — Sols: agent loop, tools, patches, snapshots, bees
 - `engine/src/bin/` — `sitebox`, `siteboxd`, `sitebox-mcp`
 
 ```bash
@@ -91,9 +95,9 @@ node skills/sitebox-skill-maintainer/scripts/check-skills.mjs
 
 ## Dashboard UI changes
 
-`dashboard/public/` is unchanged vanilla HTML/CSS/JS; it talks to the engine's
-API on port 4445. `dashboard/server.js` no longer exists — the backend is
-`siteboxd`.
+`dashboard/public/` is vanilla HTML/CSS/JS; it talks to the engine's API on
+port 4445. The backend is the Rust `siteboxd` binary — there is no Node
+dashboard server or `dashboard/server.js`.
 
 ## Skills
 

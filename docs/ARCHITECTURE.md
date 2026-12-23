@@ -36,8 +36,9 @@ The engine turns those into one server, one manifest, one check catalog.
                               ▲
   dashboard UI ──▶ dashboard.rs (axum) ──▶ supervisor.rs
   CLI/MCP      ──▶ sitebox / sitebox-mcp        │
-                                                ├─▶ static listener (in-process)
-                                                └─▶ node child (serve="node")
+                                                ├─▶ static/proxy listener (in-process, public port)
+                                                └─▶ node child (serve="node", private 127.0.0.1 port
+                                                    in 4900–5899) ◀── reverse proxy on public port
 ```
 
 ### `serve.rs` — the shared static server
@@ -53,9 +54,13 @@ the SPA entry point; a missing `.png` never does.
 
 Static sites become a `tokio::spawn` listener in the same process: no child
 process, no `node_modules`, one RSS for the whole host. `serve = "node"` sites
-are spawned with `PORT` in the environment, their stdout/stderr streamed into a
-500-line ring **and** `logs/<id>.jsonl`, so a dashboard restart no longer loses
-the reason a site died. Start is verified by polling the port, then settling.
+are different: the engine binds the manifest's public port with a reverse proxy
+(`serve::serve_proxy`) and spawns `node server.js` with `HOST=127.0.0.1` and
+`PORT` set to a free private port in **4900–5899**. The proxy is also where the
+Sols launcher gets injected into the node site's HTML. Their stdout/stderr is
+streamed into a 500-line ring **and** `logs/<id>.jsonl`, so a dashboard restart
+no longer loses the reason a site died. Start is verified by polling the public
+port, then settling.
 
 ### `checks.rs` — proof instead of prose
 
@@ -91,9 +96,10 @@ so the declared width/height cannot describe a previous build.
 Copy changed files, delete files that no longer exist, then compare sha256 on
 both sides. A partial deploy is a failure, not a warning.
 
-### `dashboard.rs` — API parity, nothing more
+### `dashboard.rs` — the HTTP surface
 
-Same endpoints and response shapes the UI already used, plus `/api/doctor`. The
+Same site endpoints and response shapes the UI already used, plus
+`/api/doctor` and the `/api/studio/*` routes wired to the Studio module. The
 manifest is loaded by id from `sites/<id>/sitebox.toml`; the registry stays
 compatible with old `sites.json` deployments.
 
@@ -117,13 +123,19 @@ studio/
 ├── llm.rs      ← OpenAI-compatible streaming + tool-call reassembly
 ├── tools.rs    ← tool schemas and dispatch; shared seam + read-only seam
 ├── patch.rs    ← anchored patch model, validation, diff, char-boundary guards
+├── apply.rs    ← the only write path: snapshot → write → build → check → restore
 ├── stage.rs    ← hard-linked staging copy + baseline-vs-staged check comparison
 ├── snapshot.rs ← content-addressed snapshots (sha256 blobs, 20 kept)
 ├── bee.rs      ← read-only workers: briefs, shared board, two-wave reports
-├── store.rs    ← threads/messages/patches as plain files
+├── store.rs    ← threads/messages/patches/timings as plain files
 ├── design.rs   ← per-site design memory (five axes, no repeats)
 ├── skills.rs   ← bundled SiteBox skills, embedded at build time
-└── config.rs   ← endpoint/model/key (key never leaves the server)
+├── config.rs   ← endpoint/model/key (key never leaves the server)
+├── b64.rs      ← base64 encode/decode for uploads and the vision probe
+├── lang.rs     ← reply-language script filtering (Thai/CJK)
+├── outline.rs  ← source-file discovery and HTML outline extraction
+├── shot.rs     ← Chromium screenshots, probes, DOM dump, SSRF-safe render proxy
+└── vision.rs   ← probes and caches whether the model accepts images
 ```
 
 The write path is deliberately narrow: the model emits an anchored
@@ -158,8 +170,9 @@ browser.
 
 ## Non-goals
 
-- Pixel-level browser verification. `verify` covers HTTP and static checks; the
-  browser layout pass remains a skill (`sitebox-verify`).
+- Pixel-diff regression testing or an automatic visual approval gate. Studio
+  can take screenshots and probe rendered routes for overflow/clipped/small
+  text, but the full browser layout audit remains a skill (`sitebox-verify`).
 - Rewriting a site's bespoke data parser. Those stay as `run` steps behind the
   manifest.
 - Multi-tenant isolation. SiteBox manages one owner's sites on one host.

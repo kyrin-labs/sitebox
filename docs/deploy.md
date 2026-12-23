@@ -3,12 +3,12 @@
 The contract the scripts enforce, so a future session does not have to reconstruct it
 from a conversation.
 
-Everything runs from the **worktree** (`~/gh-project-ywei/sitebox`) and ships through the
-**deploy clone** (`~/sitebox`, pull-only). The image is built from the deploy clone, so a
-build before `git pull` silently ships the previous commit.
+Work happens in a git worktree and ships through the **deploy clone** (pull-only;
+`SITEBOX_ROOT`, default `/home/l2s/sitebox`). The image is built from the deploy clone, so
+a build before `git pull` silently ships the previous commit.
 
 ```
-commit + push (worktree)  →  git pull (~/sitebox)  →  scripts/sitebox-deploy.sh --deploy
+commit + push (worktree)  →  git pull (deploy clone)  →  scripts/sitebox-deploy.sh --deploy
 ```
 
 ## The phases
@@ -47,16 +47,17 @@ job. Also runnable by hand; the second run of a quiet day costs about a megabyte
 
 - `sites/` — hardlinked against the previous snapshot (`rsync --link-dest`), so unchanged
   files share inodes. A snapshot is still a plain tree: restore is `cp -a`, not a tar dance.
-- `dashboard/data/` — `sites.json` and the whole `studio/` tree (threads, patches,
-  snapshots, uploads, shots, settings). There is no token store any more.
+- `dashboard/data/` — `sites.json` and the whole `studio/` tree (`threads/`,
+  `patches/`, `snapshots/`, `shots/`, `stage/`, `uploads/`, `settings.json`,
+  `vision.json`, `design.json`, `audit.jsonl`, `sid`).
 - Verification is `diff -rq` against the source plus the registry count, not a hash of an
   archive. A file that changed mid-copy is reported, not hidden.
 - Retention: 14 daily plus Sundays up to 8 weeks.
 
 `scripts/sitebox-restore-drill.sh` proves a snapshot restores, on a throwaway copy: a
 second dashboard on port 4492 reading the snapshot's data dir, the registry count, then a
-site folder deleted from the copy and restored from the snapshot, served 200 by its own
-`server.js`. Sundays 21:00 UTC, and optionally at the end of a deploy.
+site folder deleted from the copy and copied back from the snapshot. It is runnable by
+hand; `SITEBOX_BIN` and `SITEBOX_UI` override the binary and UI paths.
 
 **Known limit, and the hook that fixes it:** source and backups sit on the same filesystem
 here. `OFFBOX_TARGET=<rsync destination>` mirrors the whole backup root after each run
@@ -71,16 +72,14 @@ an external disk).
 | Message | Meaning |
 |---|---|
 | `API did not come up` | the container is unhealthy — `docker logs sitebox` |
-| `N files still owned by root` | the chown sweep did not cover a path; run it again with the container down |
-| `oversized body … expected 413` | the body cap regressed; every site is a child of this process |
+| `a 7 MB POST … expected 413` | the body cap regressed; every site is a child of this process |
 | `running set differs` | the sites that came back are not the ones that left; compare the baseline file, do not bulk-start |
-| `restore drill failed` | the snapshot does not restore — fix it before trusting the next backup |
+| `DRILL FAILED` | the snapshot does not restore — fix it before trusting the next backup |
 
 ## Security model
 
 See the README. Short version: there is no login and no per-device permission. The gate is
-the network — the dashboard listens on `0.0.0.0:4445` with no bind switch. Only
-`/api/studio/*` is gated, by `x-studio-token` for scripts or the `studio_sid` cookie the
-browser receives on load. There is no bearer-token store, no `/api/me`, and no dashboard
-audit log; the only audit is `dashboard/data/studio/audit.jsonl`, written per applied or
-undone patch.
+the network — the dashboard listens on `0.0.0.0:4445` with no bind switch. Site CRUD is
+unauthenticated; only `/api/studio/*` is gated, by `x-studio-token` for scripts or the
+`studio_sid` cookie the browser receives on load. The only audit trail is
+`dashboard/data/studio/audit.jsonl`, written per applied or undone patch.
