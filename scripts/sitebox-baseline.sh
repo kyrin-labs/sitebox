@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # SiteBox — pre-restart baseline snapshot.
 #
-# Why this exists: the dashboard keeps its PID map in memory, so every
-# `docker compose up -d --build` (recreate) forgets which sites were running.
-# Any inference done AFTER the fact is guesswork, so the only trustworthy
-# answer to "which sites should come back?" is recorded BEFORE the restart.
+# Why this exists: siteboxd now persists its desired running set in
+# dashboard/data/running.json and restores it on startup, but this independent
+# pre-restart snapshot remains the audit trail of what was actually live before
+# a `docker compose up -d --build` (recreate). Any inference done AFTER the fact
+# is guesswork, so record it BEFORE the restart.
 #
 # For each site in sites.json this records three independent facts:
 #   inConfig   — the entry exists

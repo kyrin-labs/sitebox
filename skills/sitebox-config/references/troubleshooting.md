@@ -153,8 +153,8 @@ Google Fonts needs network. On an offline machine the site falls back. Fix by se
 ## Docker
 
 - `docker compose up -d` runs the dashboard; site processes are spawned inside the container.
-- After `docker restart`/reboot, the dashboard returns but all sites are **stopped** (the running map is in memory). Start them again via API. Sites do not have a restart policy of their own.
-- Volumes: `./dashboard/data` and `./sites` are mounted, so edits and runtime config persist across container rebuilds.
+- After `docker restart`/reboot, `siteboxd` restores the sites it last had running from `dashboard/data/running.json` before `/api/sites` answers. A fresh install starts nothing; if a site did not come back, read the startup log and its `logs/<id>.jsonl` and check for a port collision.
+- Volumes: `./dashboard/data` and `./sites` are mounted, so edits, runtime config and the desired running set (`running.json`) persist across container rebuilds.
 
 ## After any fix
 

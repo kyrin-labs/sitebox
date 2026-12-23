@@ -155,7 +155,7 @@ browser.
 2. Media is never cropped; `dims.json` is generated from bytes, not assumptions.
 3. Traversal is refused by the server, not sanitised by the client.
 4. A start is `ok` only when the port is listening.
-5. Runtime state (`sites.json`, logs, fingerprints) is never committed.
+5. Runtime state (`sites.json`, `running.json`, logs, fingerprints) is never committed.
 6. Personal sites never enter the repository.
 
 ## Deployment shapes
@@ -163,8 +163,9 @@ browser.
 - **Docker (default)** — multi-stage build: Rust on Alpine produces a static
   binary; the runtime is `node:22-alpine` so `serve="node"` sites still work.
   Host networking keeps site ports identical to the manifest. `restart:
-  unless-stopped` makes the engine survive reboots; sites are started through
-  the API after boot.
+  unless-stopped` makes the engine survive reboots; it persists the desired
+  running set in `dashboard/data/running.json` and reconciles it on startup,
+  so sites come back with the engine.
 - **Bare binary** — `siteboxd --root ~/sitebox --port 4445 --ui …` under a
   systemd unit. No Node required unless a site declares it.
 

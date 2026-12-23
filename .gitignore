@@ -8,6 +8,8 @@ dashboard/data/*.tmp
 
 # Runtime PID state
 dashboard/data/.pids.json
+# Desired running set, replayed by siteboxd on startup
+dashboard/data/running.json
 
 # Ignore all sites EXCEPT the two examples
 # Any new site added to sites/ will NOT be tracked

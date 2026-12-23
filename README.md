@@ -66,6 +66,7 @@ upstream.
 - **Done means an id passed** — a check catalog with stable ids (`SB001`–`SB107`)
   and a `self-test` that proves each guard can fail
 - **Verified starts** — `ok:true` only when the port is actually listening
+- **Restore on restart** — the desired running set persists in `dashboard/data/running.json`; `siteboxd` reconciles it on startup before the API answers
 - **Persisted logs** — 500-line ring in memory plus `logs/<id>.jsonl` on disk
 - **Pipelines with fingerprints** — steps run in order; an unchanged step is
   skipped, a changed command or input re-runs it
